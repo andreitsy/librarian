@@ -4,6 +4,7 @@ mod converter;
 mod covers;
 mod routes;
 mod state;
+mod temp_files;
 #[cfg(test)]
 mod test_support;
 mod time_util;

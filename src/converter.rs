@@ -13,41 +13,7 @@ use tracing::{error, info, warn};
 use crate::calibre::{file_mtime_and_size, Book, BookFormat};
 use crate::config::Config;
 use crate::state::StateStore;
-
-const WORK_PREFIX: &str = ".tmp-";
-
-/// The folder of one conversion inside the PDF cache. It is deleted with everything in it when the
-/// conversion ends in any way, because converters also put temporary files next to their output.
-struct WorkDir(PathBuf);
-
-impl WorkDir {
-    fn create(cache_dir: &Path, book_id: i64) -> std::io::Result<Self> {
-        let dir = cache_dir.join(format!("{WORK_PREFIX}{book_id}"));
-        remove(&dir);
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        remove(&self.0);
-    }
-}
-
-fn remove(path: &Path) {
-    let removed = if path.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    };
-    match removed {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            warn!(%error, path = %path.display(), "cannot remove a temporary file");
-        }
-        _ => {}
-    }
-}
+use crate::temp_files::{remove_leftovers, TempPath};
 
 #[derive(Clone, Debug)]
 pub enum ConversionState {
@@ -69,15 +35,7 @@ pub struct PdfConverter {
 
 impl PdfConverter {
     pub fn new(config: Config, state: StateStore) -> Self {
-        // Left behind if Librarian was stopped during a conversion.
-        if let Ok(entries) = std::fs::read_dir(&config.pdf_cache_dir) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with(WORK_PREFIX) {
-                    remove(&entry.path());
-                }
-            }
-        }
-
+        remove_leftovers(&config.pdf_cache_dir);
         let permits = config.max_concurrent_conversions.max(1);
         Self {
             config,
@@ -204,12 +162,14 @@ impl PdfConverter {
         source_path: &Path,
     ) -> Result<PathBuf> {
         let (source_mtime, source_size) = file_mtime_and_size(source_path)?;
-        let work_dir = WorkDir::create(&self.config.pdf_cache_dir, book_id)
+        // Converters also put temporary files next to their output, so give each one its own folder.
+        let work_dir = TempPath::new_in(&self.config.pdf_cache_dir)
             .context("cannot write to the PDF cache")?;
+        std::fs::create_dir_all(&*work_dir)?;
 
         let final_name = format!("{book_id}.pdf");
         let final_path = self.config.pdf_cache_dir.join(&final_name);
-        let tmp_path = work_dir.0.join(&final_name);
+        let tmp_path = work_dir.join(&final_name);
 
         let mut cmd = match fmt.format.as_str() {
             "DJVU" => {

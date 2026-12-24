@@ -1,0 +1,62 @@
+//! Temporary files that sit next to the place where the finished file goes, so that moving it there
+//! is a single step.
+
+use std::io::ErrorKind;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tracing::warn;
+
+const PREFIX: &str = ".tmp-";
+
+/// An unused path for a file or folder. Whatever is there is deleted when this is dropped.
+pub struct TempPath(PathBuf);
+
+impl TempPath {
+    pub fn new_in(dir: &Path) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(dir)?;
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        Ok(Self(dir.join(format!("{PREFIX}{n}"))))
+    }
+}
+
+impl Deref for TempPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        remove(&self.0);
+    }
+}
+
+/// Remove what was left in `dir` when Librarian was stopped in the middle of something.
+pub fn remove_leftovers(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(PREFIX) {
+                remove(&entry.path());
+            }
+        }
+    }
+}
+
+fn remove(path: &Path) {
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            warn!(%error, path = %path.display(), "cannot remove a temporary file");
+        }
+        _ => {}
+    }
+}
