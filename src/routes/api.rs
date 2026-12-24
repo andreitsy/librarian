@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
@@ -166,32 +166,45 @@ pub async fn delete_bookmark(
     }
 }
 
+#[derive(Default, Deserialize)]
+pub struct FavoriteQuery {
+    #[serde(default)]
+    pub variant: String,
+}
+
+#[derive(Template)]
+#[template(
+    source = r#"{% import "macros.html" as ui %}{% call ui::favorite_button(base_path, id, is_favorite, variant) %}"#,
+    ext = "html"
+)]
+struct FavoriteButton<'a> {
+    base_path: &'a str,
+    id: i64,
+    is_favorite: bool,
+    variant: &'a str,
+}
+
 pub async fn toggle_favorite(
     State(state): State<Arc<AppState>>,
     Path(book_id): Path<i64>,
+    Query(query): Query<FavoriteQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let is_fav = match state.state.toggle_favorite(book_id) {
+    let is_favorite = match state.state.toggle_favorite(book_id) {
         Ok(v) => v,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     };
 
     if headers.contains_key("hx-request") {
-        let base = &state.config.base_path;
-        let active_cls = if is_fav { " is-fav" } else { "" };
-        let star = if is_fav { "★" } else { "☆" };
-        let title = if is_fav {
-            "Remove from favorites"
-        } else {
-            "Add to favorites"
-        };
-        let html = format!(
-            r#"<button class="fav-btn{active_cls}" hx-post="{base}/api/books/{book_id}/favorite" hx-swap="outerHTML" title="{title}" aria-label="{title}">{star}</button>"#
-        );
-        return Html(html).into_response();
+        return render_template(FavoriteButton {
+            base_path: &state.config.base_path,
+            id: book_id,
+            is_favorite,
+            variant: &query.variant,
+        });
     }
 
-    Json(serde_json::json!({ "book_id": book_id, "favorite": is_fav })).into_response()
+    Json(serde_json::json!({ "book_id": book_id, "favorite": is_favorite })).into_response()
 }
 
 #[cfg(test)]
@@ -212,5 +225,28 @@ mod tests {
         let button = app.send_json("POST", "/api/books/1/finished", "").await;
         assert!(button.text().contains("Mark as finished"));
         assert!(app.get("/").await.text().contains(shelf));
+    }
+
+    #[tokio::test]
+    async fn favorite_button_keeps_its_place_on_each_page() {
+        let app = TestApp::new(&[]);
+        for (page, class) in [
+            ("/", "fav-btn"),
+            ("/books/1", "fav-btn fav-btn-wide"),
+            ("/read/1", "fav-btn reader-fav"),
+        ] {
+            let html = app.get(page).await.text();
+            let mut buttons = html.split("<button");
+            let button = buttons.find(|b| b.contains("/favorite")).unwrap();
+            assert!(button.contains(&format!("class=\"{class}\"")), "{page}");
+
+            // Click it twice, following the address in the markup, as HTMX would.
+            let url = button.split("hx-post=\"").nth(1).unwrap();
+            let url = url.split('"').next().unwrap();
+            let on = app.htmx("POST", url).await.text();
+            assert!(on.contains(&format!("class=\"{class} is-fav\"")), "{page}");
+            let off = app.htmx("POST", url).await.text();
+            assert!(off.contains(&format!("class=\"{class}\"")), "{page}");
+        }
     }
 }

@@ -1,3 +1,4 @@
+{% import "macros.html" as ui %}
 <div class="results-bar">
     <span>Showing <strong>{{ grid.books.len() }}</strong> of <strong>{{ grid.total_matched }}</strong> books</span>
     {% if grid.total_pages > 1 %}
@@ -22,11 +23,7 @@
                   title="{% if book.needs_conversion %}Converts on demand to cached PDF{% else %}Native PDF{% endif %}">
                 {{ book.primary_format }}
             </span>
-            <button class="fav-btn{% if book.is_favorite %} is-fav{% endif %}"
-                    hx-post="{{ grid.base_path }}/api/books/{{ book.id }}/favorite"
-                    hx-swap="outerHTML"
-                    title="{% if book.is_favorite %}Remove from favorites{% else %}Add to favorites{% endif %}"
-                    aria-label="Toggle favorite">{% if book.is_favorite %}★{% else %}☆{% endif %}</button>
+            {% call ui::favorite_button(grid.base_path, book.id, book.is_favorite, "") %}
             {% if book.progress_percent > 0 %}
             <div class="cover-progress" title="{{ book.progress_percent }}% read">
                 <div class="cover-progress-fill" style="width: {{ book.progress_percent }}%"></div>

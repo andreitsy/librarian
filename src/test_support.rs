@@ -165,6 +165,17 @@ impl TestApp {
             .await
     }
 
+    /// Send the request HTMX makes for an element on the page.
+    pub async fn htmx(&self, method: &str, uri: &str) -> TestResponse {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("hx-request", "true")
+            .body(Body::empty())
+            .unwrap();
+        self.send(req).await
+    }
+
     pub async fn send_json(&self, method: &str, uri: &str, json: &str) -> TestResponse {
         let req = Request::builder()
             .method(method)

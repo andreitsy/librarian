@@ -29,11 +29,7 @@
                rel="noopener">Open Raw PDF in Native Tab ↗</a>
             {% endif %}
             {% endif %}
-            <button class="fav-btn fav-btn-wide{% if is_favorite %} is-fav{% endif %}"
-                    hx-post="{{ base_path }}/api/books/{{ id }}/favorite"
-                    hx-swap="outerHTML">
-                {% if is_favorite %}★{% else %}☆{% endif %}
-            </button>
+            {% call ui::favorite_button(base_path, id, is_favorite, "wide") %}
         </div>
 
         {% match progress %}

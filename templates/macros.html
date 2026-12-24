@@ -10,3 +10,13 @@
             hx-swap="outerHTML">{% if is_finished %}Mark as unfinished{% else %}Mark as finished{% endif %}</button>
 </div>
 {% endmacro %}
+
+{# `variant` is "" on a book cover, "wide" on the book page and "reader" in the reader's toolbar. #}
+{% macro favorite_button(base_path, id, is_favorite, variant) %}
+<button type="button"
+        class="fav-btn{% if variant == "wide" %} fav-btn-wide{% else if variant == "reader" %} reader-fav{% endif %}{% if is_favorite %} is-fav{% endif %}"
+        hx-post="{{ base_path }}/api/books/{{ id }}/favorite?variant={{ variant }}"
+        hx-swap="outerHTML"
+        title="{% if is_favorite %}Remove from favorites{% else %}Add to favorites{% endif %}"
+        aria-label="{% if is_favorite %}Remove from favorites{% else %}Add to favorites{% endif %}">{% if is_favorite %}★{% else %}☆{% endif %}</button>
+{% endmacro %}

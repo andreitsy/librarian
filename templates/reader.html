@@ -1,3 +1,4 @@
+{% import "macros.html" as ui %}
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -44,10 +45,7 @@
 
             <button type="button" id="bookmarks-toggle-btn" class="btn btn-ghost btn-xs" title="Bookmarks">Bookmarks ({{ bookmarks.len() }})</button>
 
-            <button class="fav-btn reader-fav{% if is_favorite %} is-fav{% endif %}"
-                    hx-post="{{ base_path }}/api/books/{{ book_id }}/favorite"
-                    hx-swap="outerHTML"
-                    title="Toggle favorite">{% if is_favorite %}★{% else %}☆{% endif %}</button>
+            {% call ui::favorite_button(base_path, book_id, is_favorite, "reader") %}
 
             <a id="raw-pdf-link"
                class="btn btn-primary btn-xs"
