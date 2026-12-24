@@ -80,7 +80,7 @@ impl Drop for TestDir {
 }
 
 pub struct TestApp {
-    _dir: TestDir,
+    pub dir: TestDir,
     router: Router,
 }
 
@@ -145,7 +145,7 @@ impl TestApp {
             state: state_store,
             config,
         }));
-        Self { _dir: dir, router }
+        Self { dir, router }
     }
 
     pub async fn send(&self, req: Request<Body>) -> TestResponse {

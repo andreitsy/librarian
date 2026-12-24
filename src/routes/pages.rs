@@ -690,7 +690,7 @@ pub async fn reader(
         Some(ConversionState::Queued { .. }) => ("Queued for conversion to PDF…".to_string(), String::new(), false),
         Some(ConversionState::Converting { .. }) => ("Converting to PDF and caching on disk…".to_string(), String::new(), false),
         Some(ConversionState::Failed { error, .. }) => ("Conversion failed".to_string(), error, true),
-        Some(ConversionState::Ready { .. }) => ("Ready! Opening reader…".to_string(), String::new(), false),
+        Some(ConversionState::Ready) => ("Ready! Opening reader…".to_string(), String::new(), false),
         None => ("Source file could not be located on disk.".to_string(), String::new(), true),
     };
 
@@ -731,7 +731,7 @@ pub async fn conversion_status(
         .or_else(|| state.converter.ensure_started(book));
 
     match current {
-        Some(ConversionState::Ready { .. }) => {
+        Some(ConversionState::Ready) => {
             // Reload instead of redirecting, which would drop the `#page=N` of a bookmark link.
             (
                 [("HX-Refresh", "true")],

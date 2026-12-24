@@ -16,7 +16,7 @@ use crate::state::StateStore;
 pub enum ConversionState {
     Queued { source_format: String },
     Converting { source_format: String },
-    Ready { pdf_path: PathBuf },
+    Ready,
     Failed { source_format: String, error: String },
 }
 
@@ -25,6 +25,8 @@ pub struct PdfConverter {
     config: Config,
     state: StateStore,
     semaphore: Arc<Semaphore>,
+    /// Running and failed conversions. A finished one is dropped: `ready_pdf_path` finds its PDF,
+    /// and also notices when the source file has changed since.
     jobs: Arc<Mutex<HashMap<i64, ConversionState>>>,
 }
 
@@ -71,26 +73,20 @@ impl PdfConverter {
 
     /// Ensure conversion is started (single-flight per `book.id`) and return current state.
     pub fn ensure_started(&self, book: &Book) -> Option<ConversionState> {
-        if let Some(path) = self.ready_pdf_path(book) {
-            return Some(ConversionState::Ready { pdf_path: path });
-        }
-
         let fmt = book.preferred_readable_format()?.clone();
         let source_path = book.resolve_format_path(&self.config.calibre_dir, &fmt)?;
 
         let mut guard = self.jobs.lock().expect("converter jobs mutex poisoned");
-        if let Some(existing) = guard.get(&book.id) {
-            match existing {
-                ConversionState::Queued { .. } | ConversionState::Converting { .. } => {
-                    return Some(existing.clone());
-                }
-                ConversionState::Ready { pdf_path } if pdf_path.is_file() => {
-                    return Some(existing.clone());
-                }
-                _ => {
-                    // Retry if previously failed or cache was evicted
-                }
-            }
+        if let Some(
+            running @ (ConversionState::Queued { .. } | ConversionState::Converting { .. }),
+        ) = guard.get(&book.id)
+        {
+            return Some(running.clone());
+        }
+        // Checked under the lock. A job indexes its PDF before it leaves the map, so one that has
+        // just finished is seen here instead of being started again.
+        if self.ready_pdf_path(book).is_some() {
+            return Some(ConversionState::Ready);
         }
 
         let initial = ConversionState::Queued {
@@ -110,8 +106,8 @@ impl PdfConverter {
 
     /// Inspect current conversion status without spawning a new conversion.
     pub fn status(&self, book: &Book) -> Option<ConversionState> {
-        if let Some(path) = self.ready_pdf_path(book) {
-            return Some(ConversionState::Ready { pdf_path: path });
+        if self.ready_pdf_path(book).is_some() {
+            return Some(ConversionState::Ready);
         }
         let guard = self.jobs.lock().expect("converter jobs mutex poisoned");
         guard.get(&book.id).cloned()
@@ -140,7 +136,7 @@ impl PdfConverter {
         match result {
             Ok(pdf_path) => {
                 info!(book_id, format = %fmt.format, out = %pdf_path.display(), "PDF conversion complete");
-                guard.insert(book_id, ConversionState::Ready { pdf_path });
+                guard.remove(&book_id);
             }
             Err(err) => {
                 error!(book_id, format = %fmt.format, error = %err, "PDF conversion failed");
@@ -259,5 +255,23 @@ impl PdfConverter {
         }
 
         Ok(final_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::{TestApp, SAMPLE_PDF};
+
+    #[tokio::test]
+    async fn converts_again_after_the_source_file_changes() {
+        let app = TestApp::new(&[]);
+        app.get("/read/2").await;
+        app.wait_until_converted(2).await;
+
+        let source = "library/John Smith/Old Preprint (2)/preprint.ps";
+        let edited = [SAMPLE_PDF, b"% second edition\n"].concat();
+        std::fs::write(app.dir.join(source), &edited).unwrap();
+        app.wait_until_converted(2).await;
+        assert_eq!(app.get("/books/2/file.pdf").await.body, edited);
     }
 }
