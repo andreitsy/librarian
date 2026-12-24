@@ -539,14 +539,22 @@ impl StateStore {
         Ok(())
     }
 
+    /// Returns the name of the file that this one replaces.
     pub fn upsert_local_book_format(
         &self,
         book_id: i64,
         format: &LocalBookFormatRecord,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let now = now_rfc3339();
         let mut conn = self.conn.lock().expect("state db mutex poisoned");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = tx
+            .query_row(
+                "SELECT filename FROM local_book_formats WHERE book_id = ?1 AND format = ?2",
+                params![book_id, format.format],
+                |r| r.get(0),
+            )
+            .optional()?;
         tx.execute(
             "INSERT OR REPLACE INTO local_book_formats (book_id, format, filename, size)
              VALUES (?1, ?2, ?3, ?4)",
@@ -558,7 +566,7 @@ impl StateStore {
         )?;
         bump_catalog_revision(&tx)?;
         tx.commit()?;
-        Ok(())
+        Ok(previous)
     }
 
     pub fn set_local_book_has_cover(&self, book_id: i64, has_cover: bool) -> Result<()> {
