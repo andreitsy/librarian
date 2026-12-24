@@ -135,30 +135,40 @@ pub fn add_book_from_staged(
         )?;
     }
 
+    let file_size = std::fs::metadata(&*staged_file)?.len();
+    ensure!(file_size > 0, "book file is empty");
+
     let snap = catalog.snapshot();
     let max_existing = snap.books.iter().map(|b| b.id).max().unwrap_or(0);
     let min_id = LOCAL_BOOK_ID_FLOOR.max(max_existing + 1);
-    let book_id = state.next_local_book_id(min_id)?;
+    let book_id = state.reserve_local_book_id(min_id)?;
 
     let dir = book_dir(data_dir, book_id);
-    std::fs::create_dir_all(&dir)
+    std::fs::create_dir_all(books_root(data_dir))?;
+    // Fails if the folder exists: whatever is in there belongs to another book.
+    std::fs::create_dir(&dir)
         .with_context(|| format!("cannot create local book directory {}", dir.display()))?;
 
     let ext = format.to_ascii_lowercase();
     let file_stem = sanitize_filename(&stem, book_id);
     let dest_path = dir.join(format!("{file_stem}.{ext}"));
-    let file_size = std::fs::metadata(&*staged_file)?.len();
-    ensure!(file_size > 0, "book file is empty");
-    move_into_place(&staged_file, &dest_path)?;
-
-    let mut has_cover = false;
-    if let Some(cover) = staged_cover {
-        let cover_size = std::fs::metadata(&*cover)?.len();
-        if cover_size > 0 {
-            move_into_place(&cover, &dir.join("cover.jpg"))?;
-            has_cover = true;
+    let place_files = || -> Result<bool> {
+        move_into_place(&staged_file, &dest_path)?;
+        match &staged_cover {
+            Some(cover) if std::fs::metadata(&**cover)?.len() > 0 => {
+                move_into_place(cover, &dir.join("cover.jpg"))?;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
-    }
+    };
+    let has_cover = match place_files() {
+        Ok(has_cover) => has_cover,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+    };
 
     let now = now_rfc3339();
     let uuid = generate_local_uuid(book_id);
@@ -556,6 +566,43 @@ mod tests {
         .unwrap();
         assert!(app.state.catalog.snapshot().get_book(added.id).is_none());
         assert!(!book_dir(&app.state.config.data_dir, added.id).exists());
+    }
+
+    #[test]
+    fn books_added_at_the_same_time_all_keep_their_files() {
+        let dir = TestDir::new();
+        let data_dir = dir.join("data");
+        let src = dir.join("in.pdf");
+        std::fs::write(&src, SAMPLE_PDF).unwrap();
+        StateStore::open(&data_dir.join("state.db")).unwrap();
+        // Each with its own database connection, like the server and commands next to it.
+        let add_some = || {
+            let state = StateStore::open(&data_dir.join("state.db")).unwrap();
+            let db = dir.join("no-calibre/metadata.db");
+            let catalog = CatalogStore::new(db, data_dir.clone(), state.clone(), 1);
+            for _ in 0..10 {
+                let meta = NewLocalBook::default();
+                add_book_from_file(&data_dir, &catalog, &state, &src, &meta, None).unwrap();
+            }
+            catalog
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(add_some);
+            }
+        });
+
+        let state = StateStore::open(&data_dir.join("state.db")).unwrap();
+        let books = state.list_local_books().unwrap();
+        assert_eq!(books.len(), 40);
+        for (book, _) in &books {
+            let file = book_dir(&data_dir, book.id).join("in.pdf");
+            assert_eq!(std::fs::read(file).unwrap(), SAMPLE_PDF, "book {}", book.id);
+        }
+
+        let newest = books[0].0.clone();
+        assert!(state.delete_local_book(newest.id, &newest.uuid).unwrap());
+        assert_eq!(state.reserve_local_book_id(0).unwrap(), newest.id + 1);
     }
 
     #[test]

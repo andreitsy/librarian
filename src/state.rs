@@ -411,14 +411,25 @@ impl StateStore {
         Ok(rev.and_then(|s| s.parse().ok()).unwrap_or(0))
     }
 
-    pub fn next_local_book_id(&self, min_id: i64) -> Result<i64> {
-        let conn = self.conn.lock().expect("state db mutex poisoned");
-        let current_max: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(id), 0) FROM local_books",
+    /// Reserve an ID of at least `min_id` for a new book. No other process gets the same one, and it
+    /// isn't given out again after the book is removed.
+    pub fn reserve_local_book_id(&self, min_id: i64) -> Result<i64> {
+        let mut conn = self.conn.lock().expect("state db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let last: i64 = tx.query_row(
+            "SELECT MAX(COALESCE((SELECT MAX(id) FROM local_books), 0),
+                        COALESCE((SELECT CAST(value AS INTEGER) FROM meta
+                                  WHERE key = 'last_local_book_id'), 0))",
             [],
             |r| r.get(0),
         )?;
-        Ok(current_max.max(min_id - 1) + 1)
+        let id = min_id.max(last + 1);
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_local_book_id', ?1)",
+            params![id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn list_local_books(&self) -> Result<Vec<(LocalBookRecord, Vec<LocalBookFormatRecord>)>> {
