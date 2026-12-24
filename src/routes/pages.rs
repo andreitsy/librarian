@@ -565,20 +565,18 @@ pub async fn book_detail(
         .collect();
 
     let source = state.annotations.source_of(book);
-    let annotated = state.annotations.copy_of(book).map(|copy| {
-        let starts_with_lib = if state.config.annotation_write_back {
-            crate::routes::annotations::copy_starts_with_library_pdf(&state, book)
-        } else {
-            None
-        };
-        AnnotatedView {
-            version: copy.version,
-            saved_at: format_rfc3339(copy.modified),
-            size: format_bytes(copy.size),
-            original_changed: source.is_some_and(|source| source != copy.source),
-            can_write_back: starts_with_lib.is_some(),
-            write_back_needs_backup: starts_with_lib == Some(false),
-        }
+    let starts_with_lib = if state.config.annotation_write_back {
+        crate::routes::annotations::copy_starts_with_library_pdf(&state, book).await
+    } else {
+        None
+    };
+    let annotated = state.annotations.copy_of(book).map(|copy| AnnotatedView {
+        version: copy.version,
+        saved_at: format_rfc3339(copy.modified),
+        size: format_bytes(copy.size),
+        original_changed: source.is_some_and(|source| source != copy.source),
+        can_write_back: starts_with_lib.is_some(),
+        write_back_needs_backup: starts_with_lib == Some(false),
     });
     let backups = state
         .annotations

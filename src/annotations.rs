@@ -6,17 +6,17 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tracing::{info, warn};
 
 use crate::calibre::{file_mtime_and_size, Book};
 use crate::routes::AppState;
 use crate::state::{AnnotatedPdf, StateStore};
-use crate::temp_files::{remove_leftovers, TempPath};
+use crate::temp_files::{is_temp_name, remove_leftovers, TempPath};
 use crate::time_util::now_rfc3339;
 
 /// The PDF that the reader opens for a book.
@@ -81,6 +81,30 @@ pub struct LastSave {
 
 pub type BookKey = (i64, String);
 
+/// When a file was changed, and its size.
+pub type FileStamp = (SystemTime, u64);
+
+/// Whether an annotated copy started with the library's PDF, and for which versions of the two.
+struct Comparison {
+    copy_version: String,
+    library_stamp: FileStamp,
+    starts_with_library: bool,
+}
+
+/// A temporary file in the library. Librarian doesn't search the library for leftovers, so a note in
+/// `DATA_DIR` says where it is until it is gone.
+pub struct LibraryFile {
+    // Dropped, and so deleted, in this order.
+    file: TempPath,
+    _note: TempPath,
+}
+
+impl LibraryFile {
+    pub fn path(&self) -> &Path {
+        &self.file
+    }
+}
+
 /// Encode a book UUID for safe, collision-free use in a filename.
 pub fn safe_uuid_part(uuid: &str) -> String {
     let mut out = String::with_capacity(uuid.len());
@@ -106,23 +130,30 @@ pub struct BackupFile {
 pub struct AnnotatedPdfs {
     dir: PathBuf,
     backups_dir: PathBuf,
+    /// Notes about temporary files in the library.
+    pending_dir: PathBuf,
     calibre_dir: PathBuf,
     state: StateStore,
     last_saves: Arc<Mutex<HashMap<BookKey, LastSave>>>,
+    comparisons: Arc<Mutex<HashMap<BookKey, Comparison>>>,
 }
 
 impl AnnotatedPdfs {
     pub fn new(data_dir: &Path, calibre_dir: &Path, state: StateStore) -> Self {
         let dir = data_dir.join("annotated");
         let backups_dir = data_dir.join("library-backups");
+        let pending_dir = data_dir.join("pending-write-backs");
         remove_leftovers(&dir);
         remove_leftovers(&backups_dir);
+        remove_library_leftovers(&pending_dir, calibre_dir);
         let store = Self {
             dir,
             backups_dir,
+            pending_dir,
             calibre_dir: calibre_dir.to_path_buf(),
             state,
             last_saves: Arc::default(),
+            comparisons: Arc::default(),
         };
         store.migrate_legacy_filenames();
         store
@@ -186,6 +217,36 @@ impl AnnotatedPdfs {
         }
     }
 
+    /// The result of an earlier comparison, if both files are still the same.
+    pub fn known_comparison(
+        &self,
+        key: &BookKey,
+        copy_version: &str,
+        library_stamp: FileStamp,
+    ) -> Option<bool> {
+        let comparisons = self.comparisons.lock().expect("comparisons mutex poisoned");
+        comparisons
+            .get(key)
+            .filter(|c| c.copy_version == copy_version && c.library_stamp == library_stamp)
+            .map(|c| c.starts_with_library)
+    }
+
+    pub fn remember_comparison(
+        &self,
+        key: BookKey,
+        copy_version: String,
+        library_stamp: FileStamp,
+        starts_with_library: bool,
+    ) {
+        let comparison = Comparison {
+            copy_version,
+            library_stamp,
+            starts_with_library,
+        };
+        let mut comparisons = self.comparisons.lock().expect("comparisons mutex poisoned");
+        comparisons.insert(key, comparison);
+    }
+
     pub fn copy_of(&self, book: &Book) -> Option<ReadablePdf> {
         let source = match self.record_of(book.id, &book.uuid) {
             Some(record) => record.source,
@@ -244,12 +305,29 @@ impl AnnotatedPdfs {
         Ok(())
     }
 
-    /// Save a durable copy of the library's present PDF before replacing it.
-    pub fn save_backup(&self, book: &Book, source_file: &Path) -> Result<String> {
+    /// A temporary file next to `target`, a book's PDF in the library.
+    pub fn new_library_file(&self, target: &Path) -> Result<LibraryFile> {
+        let file = TempPath::new_in(target.parent().context("the book has no folder")?)?;
+        // Relative, because the library can be somewhere else the next time.
+        let relative = file.strip_prefix(&self.calibre_dir)?;
+        let relative = relative.to_str().context("the path is not valid Unicode")?;
+        let note = TempPath::new_in(&self.pending_dir)?;
+        std::fs::write(&*note, relative)?;
+        std::fs::File::open(&*note)?.sync_all()?;
+        std::fs::File::open(&self.pending_dir)?.sync_all()?;
+        Ok(LibraryFile { file, _note: note })
+    }
+
+    /// Copy the library's present PDF. It is deleted again unless it is passed to `keep_backup`.
+    pub fn prepare_backup(&self, source_file: &Path) -> Result<TempPath> {
         let temp = TempPath::new_in(&self.backups_dir)?;
         std::fs::copy(source_file, &*temp)?;
         std::fs::File::open(&*temp)?.sync_all()?;
+        Ok(temp)
+    }
 
+    /// Give a prepared backup its name, before the library's PDF is replaced.
+    pub fn keep_backup(&self, book: &Book, temp: TempPath) -> Result<String> {
         let stamp = now_rfc3339().replace(':', "-");
         let prefix = self.backup_prefix(book);
         let mut filename = format!("{prefix}{stamp}.pdf");
@@ -263,6 +341,13 @@ impl AnnotatedPdfs {
         std::fs::rename(&*temp, &target)?;
         std::fs::File::open(&self.backups_dir)?.sync_all()?;
         Ok(filename)
+    }
+
+    /// Remove a backup of a PDF that was not replaced after all.
+    pub fn remove_backup(&self, filename: &str) {
+        if let Err(error) = std::fs::remove_file(self.backups_dir.join(filename)) {
+            warn!(%error, filename, "cannot remove an unneeded backup");
+        }
     }
 
     /// Saved backups of this book's previous library PDFs, newest first.
@@ -326,6 +411,38 @@ impl AnnotatedPdfs {
     }
 }
 
+/// Remove the temporary files that an interrupted write-back left in the library.
+fn remove_library_leftovers(pending_dir: &Path, calibre_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(pending_dir) else {
+        return;
+    };
+    for note in entries.flatten().map(|entry| entry.path()) {
+        let Ok(relative) = std::fs::read_to_string(&note) else {
+            continue;
+        };
+        let relative = Path::new(&relative);
+        let is_ours = relative.file_name().is_some_and(is_temp_name)
+            && relative.components().all(|c| matches!(c, Component::Normal(_)));
+        if is_ours {
+            let leftover = calibre_dir.join(relative);
+            // Without the folder, the library may just not be mounted. Try again next time.
+            if !leftover.parent().is_some_and(Path::is_dir) {
+                continue;
+            }
+            match std::fs::remove_file(&leftover) {
+                Ok(()) => info!(path = %leftover.display(), "removed an unfinished write-back"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    warn!(%error, path = %leftover.display(), "cannot remove an unfinished write-back");
+                    continue;
+                }
+            }
+        }
+        // Notes that are not ours were cut off before the file was created.
+        let _ = std::fs::remove_file(&note);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::AnnotatedPdfs;
@@ -386,5 +503,39 @@ mod tests {
         assert_eq!(names_in(&dir), ["1-uuid-1.pdf"]);
         let book = app.state.catalog.snapshot().get_book(1).unwrap().clone();
         assert!(migrated.copy_of(&book).is_some());
+    }
+
+    #[test]
+    fn removes_what_an_interrupted_write_back_left_in_the_library() {
+        let app = TestApp::new(&[]);
+        let folder = app.dir.join("library/Jane Doe/Quantum Notes (1)");
+        let copies = &app.state.annotations;
+        let restart = || {
+            AnnotatedPdfs::new(
+                &app.state.config.data_dir,
+                &app.state.config.calibre_dir,
+                app.state.state.clone(),
+            )
+        };
+
+        let file = copies.new_library_file(&folder.join("notes.pdf")).unwrap();
+        std::fs::write(file.path(), "partial").unwrap();
+        std::mem::forget(file); // as if Librarian was killed
+        std::fs::write(folder.join(".tmp-of-someone-else"), "").unwrap();
+        // Only temporary files inside the library are removed, whatever a note says.
+        for (name, path) in [("a", "../state.db"), ("b", "Jane Doe/Quantum Notes (1)/notes.pdf")] {
+            std::fs::write(copies.pending_dir.join(name), path).unwrap();
+        }
+
+        // While the library isn't mounted, the note is kept.
+        let library = app.dir.join("library");
+        std::fs::rename(&library, app.dir.join("unmounted")).unwrap();
+        restart();
+        std::fs::rename(app.dir.join("unmounted"), &library).unwrap();
+        assert_eq!(names_in(&folder).len(), 3);
+
+        restart();
+        assert_eq!(names_in(&folder), [".tmp-of-someone-else", "notes.pdf"]);
+        assert_eq!(names_in(&copies.pending_dir), [""; 0]);
     }
 }
