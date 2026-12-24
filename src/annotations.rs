@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use tracing::{info, warn};
 
-use crate::calibre::{file_mtime_and_size, Book};
+use crate::calibre::{file_mtime_and_size, Book, CatalogSnapshot};
 use crate::routes::AppState;
 use crate::state::{AnnotatedPdf, StateStore};
 use crate::temp_files::{is_temp_name, remove_leftovers, TempPath};
@@ -214,6 +214,42 @@ impl AnnotatedPdfs {
             if let Ok(dir) = std::fs::File::open(&self.dir) {
                 let _ = dir.sync_all();
             }
+        }
+    }
+
+    /// Rename copies `annotated/{id}.pdf` that have no database record. That happened when Librarian
+    /// was stopped just after saving one. Like before, they belong to the book that has the ID now.
+    pub fn migrate_unrecorded(&self, books: &CatalogSnapshot) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let recorded: Vec<i64> = match self.state.list_annotated_pdfs() {
+            Ok(records) => records.into_iter().map(|(id, _)| id).collect(),
+            Err(_) => return, // `migrate_legacy_filenames` has already warned
+        };
+        for legacy in entries.flatten().map(|entry| entry.path()) {
+            let id = legacy
+                .file_name()
+                .and_then(|name| name.to_str()?.strip_suffix(".pdf")?.parse::<i64>().ok());
+            let Some(book_id) = id.filter(|id| !recorded.contains(id)) else {
+                continue;
+            };
+            let Some(book) = books.get_book(book_id) else {
+                warn!(book_id, path = %legacy.display(), "annotated PDF of an unknown book");
+                continue;
+            };
+            let target = self.path(book_id, &book.uuid);
+            if target.exists() {
+                warn!(book_id, path = %legacy.display(), "the book already has another annotated PDF");
+                continue;
+            }
+            match std::fs::rename(&legacy, &target) {
+                Ok(()) => info!(book_id, to = %target.display(), "renamed unrecorded annotated PDF"),
+                Err(error) => warn!(book_id, %error, "failed to rename unrecorded annotated PDF"),
+            }
+        }
+        if let Ok(dir) = std::fs::File::open(&self.dir) {
+            let _ = dir.sync_all();
         }
     }
 
@@ -503,6 +539,21 @@ mod tests {
         assert_eq!(names_in(&dir), ["1-uuid-1.pdf"]);
         let book = app.state.catalog.snapshot().get_book(1).unwrap().clone();
         assert!(migrated.copy_of(&book).is_some());
+    }
+
+    #[test]
+    fn migrates_legacy_copies_without_a_record() {
+        let app = TestApp::new(&[]);
+        let dir = app.dir.join("data/annotated");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1.pdf"), SAMPLE_PDF).unwrap();
+        std::fs::write(dir.join("99.pdf"), SAMPLE_PDF).unwrap();
+
+        let books = app.state.catalog.snapshot();
+        app.state.annotations.migrate_unrecorded(&books);
+        assert_eq!(names_in(&dir), ["1-uuid-1.pdf", "99.pdf"]);
+        let book = books.get_book(1).unwrap();
+        assert!(app.state.annotations.copy_of(book).is_some());
     }
 
     #[test]
