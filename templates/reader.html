@@ -58,28 +58,6 @@
         </div>
     </header>
 
-    <aside id="bookmarks-drawer" class="bookmarks-drawer" hidden>
-        <div class="drawer-head">
-            <strong>Bookmarks</strong>
-            <button type="button" id="bookmarks-close-btn" class="icon-btn" aria-label="Close">✕</button>
-        </div>
-        <form id="bookmark-form" class="bookmark-form">
-            <input type="text" id="bookmark-label-input" placeholder="Note for current page (optional)…">
-            <button type="submit" class="btn btn-primary btn-sm">+ Save Current Page</button>
-        </form>
-        <ul id="bookmarks-list" class="bookmarks-list">
-            {% for bm in bookmarks %}
-            <li data-bookmark-id="{{ bm.id }}">
-                <button type="button" class="bm-jump" data-page="{{ bm.page }}">
-                    <strong>p. {{ bm.page }}</strong>
-                    {% if !bm.label.is_empty() %}<span>{{ bm.label }}</span>{% endif %}
-                </button>
-                <button type="button" class="bm-del" data-bookmark-id="{{ bm.id }}" title="Delete bookmark">✕</button>
-            </li>
-            {% endfor %}
-        </ul>
-    </aside>
-
     <main class="reader-stage">
         {% if pdfjs_available %}
         <iframe id="pdfjs-frame"
@@ -96,6 +74,28 @@
                 data-src="{{ raw_pdf_url }}"
                 title="{{ title }}"></iframe>
         {% endif %}
+
+        <aside id="bookmarks-drawer" class="bookmarks-drawer" hidden>
+            <div class="drawer-head">
+                <strong>Bookmarks</strong>
+                <button type="button" id="bookmarks-close-btn" class="icon-btn" aria-label="Close">✕</button>
+            </div>
+            <form id="bookmark-form" class="bookmark-form">
+                <input type="text" id="bookmark-label-input" placeholder="Note for current page (optional)…">
+                <button type="submit" class="btn btn-primary btn-sm">+ Save Current Page</button>
+            </form>
+            <ul id="bookmarks-list" class="bookmarks-list">
+                {% for bm in bookmarks %}
+                <li data-bookmark-id="{{ bm.id }}">
+                    <button type="button" class="bm-jump" data-page="{{ bm.page }}">
+                        <strong>p. {{ bm.page }}</strong>
+                        {% if !bm.label.is_empty() %}<span>{{ bm.label }}</span>{% endif %}
+                    </button>
+                    <button type="button" class="bm-del" data-bookmark-id="{{ bm.id }}" title="Delete bookmark">✕</button>
+                </li>
+                {% endfor %}
+            </ul>
+        </aside>
     </main>
 
     <script src="{{ base_path }}/static/js/reader.js" defer></script>
