@@ -38,12 +38,12 @@ pub const CALIBRE_SCHEMA: &str = "
     CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);
     CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, uncompressed_size INTEGER, name TEXT);";
 
-/// Book 1 is a PDF. Book 2 is a PostScript file, which has to be converted before it can be read.
+/// Book 1 is a PDF with two authors. Book 2 is a PostScript file, which has to be converted first.
 const SAMPLE_BOOKS: &str = "
     INSERT INTO books VALUES (1, 'Quantum Notes', 'Quantum Notes', '', '2004-01-01', 1.0, 'Doe, Jane', 'Jane Doe/Quantum Notes (1)', 'uuid-1', 0);
     INSERT INTO books VALUES (2, 'Old Preprint', 'Old Preprint', '', '1999-01-01', 1.0, 'Smith, John', 'John Smith/Old Preprint (2)', 'uuid-2', 0);
-    INSERT INTO authors VALUES (1, 'Jane Doe'), (2, 'John Smith');
-    INSERT INTO books_authors_link (book, author) VALUES (1, 1), (2, 2);
+    INSERT INTO authors VALUES (1, 'Doe| Jane'), (2, 'John Smith');
+    INSERT INTO books_authors_link (book, author) VALUES (1, 1), (1, 2), (2, 2);
     INSERT INTO tags VALUES (1, 'Physics');
     INSERT INTO books_tags_link (book, tag) VALUES (1, 1);
     INSERT INTO data (book, format, uncompressed_size, name) VALUES (1, 'PDF', 0, 'notes'), (2, 'PS', 0, 'preprint');";

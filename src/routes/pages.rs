@@ -807,6 +807,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn author_names_keep_their_commas() {
+        let app = TestApp::new(&[]);
+        let home = app.get("/").await.text();
+        assert!(home.contains("Doe, Jane &amp; John Smith"));
+        assert!(app.get("/authors").await.text().contains(">Doe, Jane<"));
+        let by_author = app.get("/books?author=Doe%2C%20Jane").await.text();
+        assert!(by_author.contains("Quantum Notes"));
+        assert!(!by_author.contains("Old Preprint"));
+    }
+
+    #[tokio::test]
     async fn page_reloads_itself_once_the_book_is_converted() {
         let app = TestApp::new(&[]);
         assert!(app.get("/read/2").await.text().contains("PS → PDF"));

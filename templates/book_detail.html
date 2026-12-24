@@ -63,7 +63,7 @@
                 <span>Unknown Author</span>
             {% else %}
                 {% for a in authors %}
-                    <a class="author-link" href="{{ base_path }}/books?author={{ a.encoded }}">{{ a.name }}</a>{% if !loop.last %}, {% endif %}
+                    <a class="author-link" href="{{ base_path }}/books?author={{ a.encoded }}">{{ a.name }}</a>{% if !loop.last %} &amp; {% endif %}
                 {% endfor %}
             {% endif %}
         </div>

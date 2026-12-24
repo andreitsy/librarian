@@ -57,7 +57,7 @@ impl Book {
         if self.authors.is_empty() {
             "Unknown Author".to_string()
         } else {
-            self.authors.join(", ")
+            self.authors.join(" & ")
         }
     }
 
@@ -357,10 +357,12 @@ fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
          ORDER BY bal.id",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
-            for item in rows.flatten() {
-                if let Some(&idx) = by_id.get(&item.0) {
-                    *author_counts.entry(item.1.clone()).or_insert(0) += 1;
-                    books[idx].authors.push(item.1);
+            for (book_id, name) in rows.flatten() {
+                if let Some(&idx) = by_id.get(&book_id) {
+                    // Calibre stores a comma inside an author's name as a pipe.
+                    let name = name.replace('|', ",");
+                    *author_counts.entry(name.clone()).or_insert(0) += 1;
+                    books[idx].authors.push(name);
                 }
             }
         }
