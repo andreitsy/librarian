@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use axum::extract::Request;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::HeaderValue;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use tower_http::compression::CompressionLayer;
@@ -95,7 +95,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .nest(&base_path, media)
     };
 
-    app.with_state(state).layer(TraceLayer::new_for_http())
+    app.with_state(state)
+        .layer(middleware::from_fn(refuse_other_websites))
+        .layer(TraceLayer::new_for_http())
+}
+
+/// Any website can make a browser send requests to Librarian, for example with a form that submits
+/// itself. Browsers say where a request comes from, so don't let those change anything.
+async fn refuse_other_websites(req: Request, next: Next) -> Response {
+    let site = req.headers().get("sec-fetch-site");
+    if site.is_some_and(|site| site == "cross-site") && !req.method().is_safe() {
+        return (StatusCode::FORBIDDEN, "Not allowed from another website").into_response();
+    }
+    next.run(req).await
 }
 
 /// Ensure `.mjs` files always carry `text/javascript; charset=utf-8` for Mozilla PDF.js ES modules,
@@ -204,6 +216,23 @@ mod tests {
                 let uri = format!("{base}{page}");
                 assert!(found.contains(&uri), "no link to {uri}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_websites_cannot_change_anything() {
+        let app = TestApp::new(&[]);
+        for (site, status) in [
+            ("cross-site", StatusCode::FORBIDDEN),
+            ("same-origin", StatusCode::OK),
+        ] {
+            let click = Request::post("/api/books/1/favorite").header("sec-fetch-site", site);
+            let click = app.send(click.body(Body::empty()).unwrap()).await;
+            assert_eq!(click.status, status, "{site}");
+
+            let link = Request::get("/books/1").header("sec-fetch-site", site);
+            let link = app.send(link.body(Body::empty()).unwrap()).await;
+            assert_eq!(link.status, StatusCode::OK, "{site}");
         }
     }
 
