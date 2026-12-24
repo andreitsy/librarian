@@ -20,6 +20,7 @@
     let version = shell.dataset.pdfVersion; // what the server has, as far as this page knows
     let annotated = shell.dataset.annotated === "true";
     let savedChanges = ""; // the changes that are part of that version
+    let needsWholeFile = false; // whether that version starts differently than the file opened here
     let seenChanges = ""; // the changes at the last check
     let saving = null; // the save that is running
     let nextSaveAt = 0;
@@ -80,16 +81,16 @@
     /** Save everything, including what is being worked on. */
     function saveNow() {
         if (editor) editor.unselectAll();
-        return save(false);
+        return save();
     }
 
-    async function save(wholeFile) {
+    async function save() {
         while (saving) await saving;
-        if (!isBookOpen() || (!wholeFile && changes() === savedChanges)) {
+        if (!isBookOpen() || changes() === savedChanges) {
             render();
             return;
         }
-        saving = upload(wholeFile)
+        saving = upload()
             .then(() => {
                 failure = "";
             })
@@ -105,12 +106,13 @@
         await saving;
     }
 
-    async function upload(wholeFile) {
+    async function upload() {
         const startedAt = performance.now();
         const included = changes();
         const bytes = await pdf.saveDocument();
-        // PDF.js keeps the file as it was opened and adds the changes at its end. Send only those.
-        const offset = wholeFile ? 0 : (await pdf.getDownloadInfo()).length;
+        // PDF.js keeps the file as it was opened and adds the changes at its end. Send only those, if
+        // the server has the rest.
+        const offset = needsWholeFile ? 0 : (await pdf.getDownloadInfo()).length;
         const query = new URLSearchParams({ base: version, offset, source: shell.dataset.pdfSource });
         const response = await fetch(`${bookApi}/annotated.pdf?${query}`, {
             method: "PUT",
@@ -120,13 +122,14 @@
 
         if (response.status === 409) {
             const current = await response.json();
-            if (annotated || current.annotated || wholeFile) {
+            if (annotated || current.annotated) {
                 otherVersion = current.version;
                 return;
             }
             // Nobody's work is at stake: the book was only converted again, or its file replaced.
             version = current.version;
-            await upload(true);
+            needsWholeFile = true;
+            await upload();
             return;
         }
         if (!response.ok) throw new Error(await response.text());
@@ -135,6 +138,7 @@
         version = current.version;
         annotated = current.annotated;
         savedChanges = included;
+        needsWholeFile = false;
         // Very large books take a while, so save them less often.
         nextSaveAt = Date.now() + 10 * (performance.now() - startedAt);
     }
@@ -159,7 +163,7 @@
         const settled = current === seenChanges;
         seenChanges = current;
         const due = settled && current !== savedChanges && Date.now() >= nextSaveAt;
-        if (due && otherVersion === null) save(false);
+        if (due && otherVersion === null) save();
         else render();
     }, CHECK_EVERY_MS);
 
@@ -195,8 +199,10 @@
     document.getElementById("conflict-reload").addEventListener("click", reload);
     document.getElementById("conflict-keep").addEventListener("click", () => {
         version = otherVersion;
+        savedChanges = null; // that version has none of them
+        needsWholeFile = true;
         otherVersion = null;
-        save(true);
+        save();
     });
 
     // On phones, this may be the last chance to save.
