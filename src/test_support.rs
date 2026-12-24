@@ -154,10 +154,12 @@ impl TestApp {
         let CliAction::Run(config) = Config::from_args_and_env(&[], &vars).unwrap() else {
             panic!("expected Run");
         };
+        let config = *config;
         let state_store = StateStore::open(&config.state_db).unwrap();
         let state = Arc::new(AppState {
             catalog: CatalogStore::new(
                 config.metadata_db.clone(),
+                config.data_dir.clone(),
                 state_store.clone(),
                 config.catalog_refresh_secs,
             ),
@@ -172,6 +174,17 @@ impl TestApp {
         });
         let router = build_router(Arc::clone(&state));
         Self { dir, state, router }
+    }
+
+    /// Bind this test router to an ephemeral loopback port for end-to-end HTTP client tests.
+    pub async fn start_http_server(&self) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = self.router.clone();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), handle)
     }
 
     pub async fn send(&self, req: Request<Body>) -> TestResponse {

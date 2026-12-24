@@ -1,18 +1,20 @@
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::local_books;
 use crate::metadata;
-use crate::state::{Override, StateStore};
+use crate::state::{Override, ReadingProgress, StateStore};
 use crate::time_util::{format_bytes, now_rfc3339};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BookFormat {
     pub format: String,
     pub name: String,
@@ -25,7 +27,7 @@ impl BookFormat {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BookIdentifier {
     pub id_type: String,
     pub value: String,
@@ -47,6 +49,9 @@ pub struct Book {
     pub rating: Option<i64>,
     pub pubdate: String,
     pub path: String,
+    /// Present for books stored in Librarian's writable store (`DATA_DIR/books/<id>`).
+    /// `None` for books from the read-only Calibre library.
+    pub local_dir: Option<PathBuf>,
     pub has_cover: bool,
     pub comment_text: String,
     pub identifiers: Vec<BookIdentifier>,
@@ -55,6 +60,42 @@ pub struct Book {
 }
 
 impl Book {
+    pub fn empty_local(id: i64, uuid: String, dir: PathBuf) -> Self {
+        Self {
+            id,
+            uuid,
+            title: String::new(),
+            title_sort: String::new(),
+            author_sort: String::new(),
+            authors: Vec::new(),
+            tags: Vec::new(),
+            series: None,
+            series_index: 1.0,
+            publisher: None,
+            languages: Vec::new(),
+            rating: None,
+            pubdate: String::new(),
+            path: id.to_string(),
+            local_dir: Some(dir),
+            has_cover: false,
+            comment_text: String::new(),
+            identifiers: Vec::new(),
+            formats: Vec::new(),
+            search_blob: String::new(),
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local_dir.is_some()
+    }
+
+    pub fn book_dir(&self, calibre_dir: &Path) -> PathBuf {
+        match &self.local_dir {
+            Some(dir) => dir.clone(),
+            None => calibre_dir.join(&self.path),
+        }
+    }
+
     pub fn authors_display(&self) -> String {
         if self.authors.is_empty() {
             "Unknown Author".to_string()
@@ -83,7 +124,7 @@ impl Book {
     }
 
     pub fn resolve_format_path(&self, calibre_dir: &Path, fmt: &BookFormat) -> Option<PathBuf> {
-        let dir = calibre_dir.join(&self.path);
+        let dir = self.book_dir(calibre_dir);
         let lower_ext = fmt.format.to_lowercase();
         let candidate = dir.join(format!("{}.{}", fmt.name, lower_ext));
         if candidate.is_file() {
@@ -113,7 +154,7 @@ impl Book {
         if !self.has_cover {
             return None;
         }
-        let p = calibre_dir.join(&self.path).join("cover.jpg");
+        let p = self.book_dir(calibre_dir).join("cover.jpg");
         if p.is_file() {
             Some(p)
         } else {
@@ -132,7 +173,7 @@ impl Book {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FacetCount {
     pub name: String,
     pub count: usize,
@@ -216,8 +257,12 @@ struct FileStamp {
 
 struct InnerCatalog {
     snapshot: Arc<CatalogSnapshot>,
-    /// The version of the file that `snapshot` was read from, or `None` while it can't be read.
+    /// The last successfully loaded Calibre-only books (preserved if Calibre temporarily disappears).
+    calibre_books: Vec<Book>,
+    /// The version of `metadata.db` that `calibre_books` was read from, or `None` while unreadable.
     last_stamp: Option<FileStamp>,
+    /// Last observed `catalog_revision` in `state.db` (tracks local book and override mutations).
+    last_state_rev: Option<i64>,
     /// Why the file can't be read. Kept so that a lasting problem is logged only once.
     last_error: Option<String>,
     last_checked: Instant,
@@ -226,20 +271,29 @@ struct InnerCatalog {
 #[derive(Clone)]
 pub struct CatalogStore {
     metadata_db: PathBuf,
+    data_dir: PathBuf,
     state: StateStore,
     refresh_interval: Duration,
     inner: Arc<RwLock<InnerCatalog>>,
 }
 
 impl CatalogStore {
-    pub fn new(metadata_db: PathBuf, state: StateStore, refresh_secs: u64) -> Self {
+    pub fn new(
+        metadata_db: PathBuf,
+        data_dir: PathBuf,
+        state: StateStore,
+        refresh_secs: u64,
+    ) -> Self {
         let store = Self {
             metadata_db,
+            data_dir,
             state,
             refresh_interval: Duration::from_secs(refresh_secs.max(1)),
             inner: Arc::new(RwLock::new(InnerCatalog {
                 snapshot: Arc::new(CatalogSnapshot::empty()),
+                calibre_books: Vec::new(),
                 last_stamp: None,
+                last_state_rev: None,
                 last_error: None,
                 last_checked: Instant::now(),
             })),
@@ -249,7 +303,8 @@ impl CatalogStore {
     }
 
     /// Return the current catalog snapshot, hot-reloading transparently if `metadata.db`
-    /// changed on disk (checked at most once every `refresh_interval`).
+    /// or Librarian's `state.db` catalog revision changed on disk (checked at most once every
+    /// `refresh_interval`).
     pub fn snapshot(&self) -> Arc<CatalogSnapshot> {
         {
             let guard = self.inner.read().expect("catalog rwlock poisoned");
@@ -260,59 +315,86 @@ impl CatalogStore {
         self.refresh()
     }
 
-    /// Load the library if its file has changed. While the file can't be read, the last known books
-    /// stay available, marked as not readable, and every check tries again.
+    /// Load the library if `metadata.db` or `state.db` catalog state changed. While `metadata.db`
+    /// can't be read, the last known Calibre books (plus any Librarian-managed local books) stay
+    /// available, with `readable = false`, and every check tries again.
     fn refresh(&self) -> Arc<CatalogSnapshot> {
         let stamp = read_file_stamp(&self.metadata_db);
+        let state_rev = self.state.catalog_revision().unwrap_or(0);
         let mut guard = self.inner.write().expect("catalog rwlock poisoned");
         guard.last_checked = Instant::now();
 
-        if matches!(stamp, Ok(stamp) if guard.last_stamp == Some(stamp)) {
+        let calibre_unchanged = matches!(stamp, Ok(s) if guard.last_stamp == Some(s));
+        let state_unchanged = guard.last_state_rev == Some(state_rev);
+        if calibre_unchanged && state_unchanged {
             return Arc::clone(&guard.snapshot);
         }
-        let loaded = stamp.and_then(|stamp| {
-            let mut snap = load_snapshot(&self.metadata_db)?;
-            let book_uuids: Vec<(i64, String)> = snap
-                .books
-                .iter()
-                .map(|b| (b.id, b.uuid.clone()))
-                .collect();
-            if let Err(err) = self.state.backfill_book_uuids(&book_uuids) {
-                warn!(error = %format!("{err:#}"), "failed to backfill book UUIDs in state.db");
-            }
-            snap.set_overrides(&self.state.list_overrides()?);
-            Ok((stamp, snap))
-        });
-        match loaded {
-            Ok((stamp, snap)) => {
-                info!(
-                    books = snap.books.len(),
-                    db = %self.metadata_db.display(),
-                    "loaded Calibre catalog snapshot"
-                );
-                guard.snapshot = Arc::new(snap);
-                guard.last_stamp = Some(stamp);
-                guard.last_error = None;
-            }
-            Err(err) => {
-                let error = format!("{err:#}");
-                if guard.last_error.as_ref() != Some(&error) {
-                    warn!(%error, "cannot read the Calibre library; keeping the last known books");
+
+        let mut calibre_readable = guard.snapshot.readable;
+        if !calibre_unchanged {
+            match stamp.and_then(|s| Ok((s, load_calibre_books(&self.metadata_db)?))) {
+                Ok((s, books)) => {
+                    info!(
+                        books = books.len(),
+                        db = %self.metadata_db.display(),
+                        "loaded Calibre catalog snapshot"
+                    );
+                    let uuids: Vec<_> = books.iter().map(|b| (b.id, b.uuid.clone())).collect();
+                    if let Err(err) = self.state.backfill_book_uuids(&uuids) {
+                        warn!(error = %format!("{err:#}"), "failed to backfill book UUIDs in state.db");
+                    }
+                    guard.calibre_books = books;
+                    guard.last_stamp = Some(s);
+                    guard.last_error = None;
+                    calibre_readable = true;
                 }
-                if guard.snapshot.readable {
-                    Arc::make_mut(&mut guard.snapshot).readable = false;
+                Err(err) => {
+                    let error = format!("{err:#}");
+                    if guard.last_error.as_ref() != Some(&error) {
+                        warn!(%error, "cannot read the Calibre library; keeping the last known books");
+                    }
+                    guard.last_stamp = None;
+                    guard.last_error = Some(error);
+                    calibre_readable = false;
                 }
-                guard.last_stamp = None;
-                guard.last_error = Some(error);
             }
         }
+
+        let local_books = match self.state.list_local_books() {
+            Ok(list) => list
+                .into_iter()
+                .map(|(rec, fmts)| local_books::record_to_book(&self.data_dir, rec, fmts))
+                .collect(),
+            Err(err) => {
+                warn!(error = %err, "failed to load local books from state.db");
+                Vec::new()
+            }
+        };
+        let overrides = self.state.list_overrides().unwrap_or_default();
+
+        let snap = build_snapshot(calibre_readable, &guard.calibre_books, local_books, &overrides);
+        guard.snapshot = Arc::new(snap);
+        guard.last_state_rev = Some(state_rev);
         Arc::clone(&guard.snapshot)
+    }
+
+    /// Force an immediate reload of local books and overrides (plus Calibre if `metadata.db` changed).
+    pub fn reload_now(&self) {
+        {
+            let mut guard = self.inner.write().expect("catalog rwlock poisoned");
+            guard.last_state_rev = None;
+        }
+        self.refresh();
     }
 
     /// Read the library again, as after a change in Calibre.
     #[cfg(test)]
     pub fn reload(&self) {
-        self.inner.write().unwrap().last_stamp = None;
+        {
+            let mut guard = self.inner.write().expect("catalog rwlock poisoned");
+            guard.last_stamp = None;
+            guard.last_state_rev = None;
+        }
         self.refresh();
     }
 
@@ -320,9 +402,43 @@ impl CatalogStore {
     pub fn update_overrides(&self) -> Result<()> {
         let mut guard = self.inner.write().expect("catalog rwlock poisoned");
         let overrides = self.state.list_overrides()?;
+        let rev = self.state.catalog_revision().unwrap_or(0);
         Arc::make_mut(&mut guard.snapshot).set_overrides(&overrides);
+        guard.last_state_rev = Some(rev);
         Ok(())
     }
+}
+
+fn build_snapshot(
+    calibre_readable: bool,
+    calibre_books: &[Book],
+    local_books: Vec<Book>,
+    overrides: &[Override],
+) -> CatalogSnapshot {
+    let mut books = Vec::with_capacity(calibre_books.len() + local_books.len());
+    // Local books (IDs >= 1_000_000, sorted DESC) first, then Calibre books (sorted DESC).
+    books.extend(local_books);
+    books.extend(calibre_books.iter().cloned());
+
+    let mut by_id = HashMap::with_capacity(books.len());
+    let mut format_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, book) in books.iter_mut().enumerate() {
+        by_id.insert(book.id, idx);
+        for f in &book.formats {
+            *format_counts.entry(f.format.clone()).or_insert(0) += 1;
+        }
+        book.search_blob = search_blob(book);
+    }
+
+    let mut snap = CatalogSnapshot {
+        readable: calibre_readable,
+        books,
+        by_id,
+        formats: format_counts,
+        ..CatalogSnapshot::empty()
+    };
+    snap.set_overrides(overrides);
+    snap
 }
 
 fn read_file_stamp(path: &Path) -> Result<FileStamp> {
@@ -368,7 +484,7 @@ fn for_each_row(
     Ok(())
 }
 
-fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
+fn load_calibre_books(metadata_db: &Path) -> Result<Vec<Book>> {
     let uri = sqlite_ro_uri(metadata_db);
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
@@ -404,6 +520,7 @@ fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
                 rating: None,
                 pubdate: row.get(6)?,
                 path: row.get(7)?,
+                local_dir: None,
                 has_cover: row.get::<_, i64>(8)? != 0,
                 comment_text: String::new(),
                 identifiers: Vec::new(),
@@ -531,7 +648,6 @@ fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
         },
     )?;
 
-    let mut format_counts: BTreeMap<String, usize> = BTreeMap::new();
     for_each_row(
         &conn,
         "formats",
@@ -543,24 +659,13 @@ fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
             let name = row.get(2)?;
             let size = u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0);
             if let Some(&idx) = by_id.get(&row.get(0)?) {
-                *format_counts.entry(format.clone()).or_insert(0) += 1;
                 books[idx].formats.push(BookFormat { format, name, size });
             }
             Ok(())
         },
     )?;
 
-    for book in &mut books {
-        book.search_blob = search_blob(book);
-    }
-
-    Ok(CatalogSnapshot {
-        readable: true,
-        books,
-        by_id,
-        formats: format_counts,
-        ..CatalogSnapshot::empty()
-    })
+    Ok(books)
 }
 
 /// Everything that a search looks through, prepared once to keep searching fast.
@@ -628,10 +733,13 @@ pub fn strip_html_to_text(html: &str) -> String {
             '>' => {
                 in_tag = false;
                 let t = tag_buf.trim().to_ascii_lowercase();
-                if t.starts_with("br") || t.starts_with("/p") || t.starts_with("/div") || t.starts_with("/li") {
-                    if !out.ends_with("\n\n") {
-                        out.push('\n');
-                    }
+                if (t.starts_with("br")
+                    || t.starts_with("/p")
+                    || t.starts_with("/div")
+                    || t.starts_with("/li"))
+                    && !out.ends_with("\n\n")
+                {
+                    out.push('\n');
                 }
             }
             _ if in_tag => {
@@ -654,6 +762,107 @@ pub fn strip_html_to_text(html: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// Shared search, facet-filter, and sort parameters used by the web UI, REST API, and CLI.
+#[derive(Clone, Debug, Default)]
+pub struct SearchFilter {
+    pub q: String,
+    pub author: String,
+    pub tag: String,
+    pub series: String,
+    pub format: String,
+    pub status: String,
+    pub sort: String,
+}
+
+/// Filter and sort catalog books consistently across the web UI, REST API, and CLI.
+pub fn filter_and_sort_books<'a>(
+    books: &'a [Book],
+    filter: &SearchFilter,
+    progress_map: &HashMap<(i64, String), ReadingProgress>,
+    favorites: &HashSet<(i64, String)>,
+    annotated_ids: Option<&HashSet<i64>>,
+) -> Vec<&'a Book> {
+    let author_filter = filter.author.trim().to_lowercase();
+    let tag_filter = filter.tag.trim().to_lowercase();
+    let series_filter = filter.series.trim().to_lowercase();
+    let format_filter = filter.format.trim().to_ascii_uppercase();
+    let status_filter = filter.status.trim().to_ascii_lowercase();
+
+    let mut matched: Vec<&Book> = books
+        .iter()
+        .filter(|b| {
+            if !matches_query(b, &filter.q) {
+                return false;
+            }
+            if !author_filter.is_empty()
+                && !b.authors.iter().any(|a| a.to_lowercase() == author_filter)
+            {
+                return false;
+            }
+            if !tag_filter.is_empty() && !b.tags.iter().any(|t| t.to_lowercase() == tag_filter) {
+                return false;
+            }
+            if !series_filter.is_empty()
+                && b.series
+                    .as_ref()
+                    .map(|s| s.to_lowercase() != series_filter)
+                    .unwrap_or(true)
+            {
+                return false;
+            }
+            if !format_filter.is_empty() && !b.formats.iter().any(|f| f.format == format_filter) {
+                return false;
+            }
+            let key = (b.id, b.uuid.clone());
+            match status_filter.as_str() {
+                "reading" => progress_map
+                    .get(&key)
+                    .map(|p| !p.is_finished)
+                    .unwrap_or(false),
+                "finished" => progress_map
+                    .get(&key)
+                    .map(|p| p.is_finished)
+                    .unwrap_or(false),
+                "favorites" => favorites.contains(&key),
+                "annotated" => annotated_ids.is_some_and(|set| set.contains(&b.id)),
+                "local" => b.is_local(),
+                _ => true,
+            }
+        })
+        .collect();
+
+    match filter.sort.as_str() {
+        "title" => matched.sort_by_key(|b| b.title_sort.to_lowercase()),
+        "author" => matched.sort_by(|a, b| {
+            a.author_sort
+                .to_lowercase()
+                .cmp(&b.author_sort.to_lowercase())
+                .then_with(|| a.title_sort.to_lowercase().cmp(&b.title_sort.to_lowercase()))
+        }),
+        "recent" => matched.sort_by(|a, b| {
+            let ua = progress_map.get(&(a.id, a.uuid.clone())).map(|p| p.updated_at.as_str());
+            let ub = progress_map.get(&(b.id, b.uuid.clone())).map(|p| p.updated_at.as_str());
+            match (ua, ub) {
+                (Some(sa), Some(sb)) => sb.cmp(sa),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => b.id.cmp(&a.id),
+            }
+        }),
+        _ => {
+            if !series_filter.is_empty() {
+                matched.sort_by(|a, b| {
+                    a.series_index
+                        .partial_cmp(&b.series_index)
+                        .unwrap_or(Ordering::Equal)
+                });
+            }
+        }
+    }
+
+    matched
 }
 
 /// Check if a book's `search_blob` matches all whitespace-separated query tokens.
@@ -708,7 +917,7 @@ mod tests {
             ))
             .unwrap();
 
-        let store = CatalogStore::new(db_path.clone(), empty_state(&dir), 5);
+        let store = CatalogStore::new(db_path.clone(), dir.to_path_buf(), empty_state(&dir), 5);
         let snap = store.snapshot();
         assert!(snap.readable);
         assert_eq!(snap.books.len(), 1);
@@ -744,8 +953,9 @@ mod tests {
 
     /// A store that looks at the file on every call.
     fn eager_store(db: &Path) -> CatalogStore {
-        let state = empty_state(db.parent().unwrap());
-        let mut store = CatalogStore::new(db.to_path_buf(), state, 1);
+        let dir = db.parent().unwrap();
+        let state = empty_state(dir);
+        let mut store = CatalogStore::new(db.to_path_buf(), dir.to_path_buf(), state, 1);
         store.refresh_interval = Duration::ZERO;
         store
     }

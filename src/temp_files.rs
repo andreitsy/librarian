@@ -19,7 +19,8 @@ impl TempPath {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(dir)?;
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Ok(Self(dir.join(format!("{PREFIX}{n}"))))
+        let pid = std::process::id();
+        Ok(Self(dir.join(format!("{PREFIX}{pid}-{n}"))))
     }
 }
 

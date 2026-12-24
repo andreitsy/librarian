@@ -39,6 +39,11 @@ pub struct PdfConverter {
 impl PdfConverter {
     pub fn new(config: Config, state: StateStore) -> Self {
         remove_leftovers(&config.pdf_cache_dir);
+        Self::new_without_cleanup(config, state)
+    }
+
+    /// Construct a converter without sweeping leftover `.tmp-*` files (safe when a server may be running).
+    pub fn new_without_cleanup(config: Config, state: StateStore) -> Self {
         let permits = config.max_concurrent_conversions.max(1);
         Self {
             config,
@@ -109,6 +114,38 @@ impl PdfConverter {
         });
 
         Some(initial)
+    }
+
+    /// Convert a book to PDF synchronously (waiting for completion) and return the PDF path.
+    /// When `force` is true, any existing cached PDF is invalidated and regenerated.
+    pub async fn convert_now(&self, book: &Book, force: bool) -> Result<PathBuf> {
+        let fmt = book
+            .preferred_readable_format()
+            .with_context(|| format!("book #{} has no readable/convertible format", book.id))?
+            .clone();
+        let source_path = book
+            .resolve_format_path(&self.config.calibre_dir, &fmt)
+            .with_context(|| format!("source file for book #{} ({}) missing on disk", book.id, fmt.format))?;
+
+        if fmt.format == "PDF" {
+            return Ok(source_path);
+        }
+
+        if force {
+            if let Ok(Some(old_file)) = self.state.delete_pdf_cache(book.id) {
+                let _ = std::fs::remove_file(self.config.pdf_cache_dir.join(old_file));
+            }
+        } else if let Some(ready) = self.ready_pdf_path(book) {
+            return Ok(ready);
+        }
+
+        let _permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .context("conversion semaphore closed")?;
+        self.convert_to_cache(book.id, &fmt, &source_path).await
     }
 
     /// Inspect current conversion status without spawning a new conversion.
@@ -539,6 +576,7 @@ mod tests {
         config.gs_bin = fake_gs;
         let catalog = crate::calibre::CatalogStore::new(
             config.metadata_db.clone(),
+            config.data_dir.clone(),
             app.state.state.clone(),
             1,
         );
@@ -590,6 +628,7 @@ mod tests {
         config.gs_bin = PathBuf::from("/nonexistent/gs");
         let catalog = crate::calibre::CatalogStore::new(
             config.metadata_db.clone(),
+            config.data_dir.clone(),
             app.state.state.clone(),
             1,
         );

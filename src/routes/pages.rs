@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -8,7 +7,9 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 
-use crate::calibre::{matches_query, Book, BookFormat, BookIdentifier, FacetCount};
+use crate::calibre::{
+    filter_and_sort_books, Book, BookFormat, BookIdentifier, FacetCount, SearchFilter,
+};
 use crate::converter::ConversionState;
 use crate::metadata;
 use crate::routes::AppState;
@@ -319,88 +320,16 @@ fn build_grid(
     progress_map: &HashMap<(i64, String), ReadingProgress>,
     favorites: &HashSet<(i64, String)>,
 ) -> BookGridData {
-    let author_filter = query.author.trim().to_lowercase();
-    let tag_filter = query.tag.trim().to_lowercase();
-    let series_filter = query.series.trim().to_lowercase();
-    let format_filter = query.format.trim().to_ascii_uppercase();
-    let status_filter = query.status.trim().to_ascii_lowercase();
-
-    let mut matched: Vec<&Book> = books
-        .iter()
-        .filter(|b| {
-            if !matches_query(b, &query.q) {
-                return false;
-            }
-            if !author_filter.is_empty()
-                && !b.authors.iter().any(|a| a.to_lowercase() == author_filter)
-            {
-                return false;
-            }
-            if !tag_filter.is_empty() && !b.tags.iter().any(|t| t.to_lowercase() == tag_filter) {
-                return false;
-            }
-            if !series_filter.is_empty()
-                && b.series
-                    .as_ref()
-                    .map(|s| s.to_lowercase() != series_filter)
-                    .unwrap_or(true)
-            {
-                return false;
-            }
-            if !format_filter.is_empty()
-                && !b.formats.iter().any(|f| f.format == format_filter)
-            {
-                return false;
-            }
-            let key = (b.id, b.uuid.clone());
-            match status_filter.as_str() {
-                "reading" => progress_map
-                    .get(&key)
-                    .map(|p| !p.is_finished)
-                    .unwrap_or(false),
-                "finished" => progress_map
-                    .get(&key)
-                    .map(|p| p.is_finished)
-                    .unwrap_or(false),
-                "favorites" => favorites.contains(&key),
-                _ => true,
-            }
-        })
-        .collect();
-
-    match query.sort.as_str() {
-        "title" => matched.sort_by(|a, b| a.title_sort.to_lowercase().cmp(&b.title_sort.to_lowercase())),
-        "author" => matched.sort_by(|a, b| {
-            a.author_sort
-                .to_lowercase()
-                .cmp(&b.author_sort.to_lowercase())
-                .then_with(|| a.title_sort.to_lowercase().cmp(&b.title_sort.to_lowercase()))
-        }),
-        "recent" => matched.sort_by(|a, b| {
-            let ua = progress_map
-                .get(&(a.id, a.uuid.clone()))
-                .map(|p| p.updated_at.as_str());
-            let ub = progress_map
-                .get(&(b.id, b.uuid.clone()))
-                .map(|p| p.updated_at.as_str());
-            match (ua, ub) {
-                (Some(sa), Some(sb)) => sb.cmp(sa),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => b.id.cmp(&a.id),
-            }
-        }),
-        _ => {
-            // Default: newest added in Calibre first (books already sorted by id DESC)
-            if !series_filter.is_empty() {
-                matched.sort_by(|a, b| {
-                    a.series_index
-                        .partial_cmp(&b.series_index)
-                        .unwrap_or(Ordering::Equal)
-                });
-            }
-        }
-    }
+    let filter = SearchFilter {
+        q: query.q.clone(),
+        author: query.author.clone(),
+        tag: query.tag.clone(),
+        series: query.series.clone(),
+        format: query.format.clone(),
+        status: query.status.clone(),
+        sort: query.sort.clone(),
+    };
+    let matched = filter_and_sort_books(books, &filter, progress_map, favorites, None);
 
     let page_size = state.config.page_size.max(1);
     let total_matched = matched.len();
@@ -565,7 +494,7 @@ pub async fn book_detail(
         .collect();
 
     let source = state.annotations.source_of(book);
-    let starts_with_lib = if state.config.annotation_write_back {
+    let starts_with_lib = if state.config.annotation_write_back && !book.is_local() {
         crate::routes::annotations::copy_starts_with_library_pdf(&state, book).await
     } else {
         None

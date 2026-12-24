@@ -66,17 +66,11 @@ pub struct Config {
 }
 
 pub enum CliAction {
-    Run(Config),
+    Run(Box<Config>),
     Help(String),
 }
 
 impl Config {
-    pub fn load() -> Result<CliAction> {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        let env_map: HashMap<String, String> = std::env::vars().collect();
-        Self::from_args_and_env(&args, &env_map)
-    }
-
     pub fn help_text() -> String {
         [
             "librarian — self-hosted Calibre web library and PDF reader",
@@ -301,7 +295,7 @@ impl Config {
             .transpose()?
             .unwrap_or(false);
 
-        Ok(CliAction::Run(Self {
+        Ok(CliAction::Run(Box::new(Self {
             bind_addr,
             base_path,
             calibre_dir,
@@ -324,7 +318,7 @@ impl Config {
             mutool_bin,
             ps2pdf_bin,
             annotation_write_back,
-        }))
+        })))
     }
 }
 

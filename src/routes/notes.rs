@@ -206,7 +206,7 @@ pub async fn export(State(state): State<Arc<AppState>>, Path(book_id): Path<i64>
     }
 }
 
-fn as_markdown(book: &Book, notes: &[Note], bookmarks: &[Bookmark]) -> String {
+pub fn as_markdown(book: &Book, notes: &[Note], bookmarks: &[Bookmark]) -> String {
     // JSON strings and lists are valid YAML.
     let tags: Vec<_> = book.tags.iter().map(|t| obsidian_tag(t)).collect();
     let mut out = format!(
