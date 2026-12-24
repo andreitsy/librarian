@@ -81,6 +81,7 @@ impl Drop for TestDir {
 
 pub struct TestApp {
     pub dir: TestDir,
+    pub state: Arc<AppState>,
     router: Router,
 }
 
@@ -139,13 +140,14 @@ impl TestApp {
             panic!("expected Run");
         };
         let state_store = StateStore::open(&config.state_db).unwrap();
-        let router = build_router(Arc::new(AppState {
+        let state = Arc::new(AppState {
             catalog: CatalogStore::new(config.metadata_db.clone(), config.catalog_refresh_secs),
             converter: PdfConverter::new(config.clone(), state_store.clone()),
             state: state_store,
             config,
-        }));
-        Self { dir, router }
+        });
+        let router = build_router(Arc::clone(&state));
+        Self { dir, state, router }
     }
 
     pub async fn send(&self, req: Request<Body>) -> TestResponse {

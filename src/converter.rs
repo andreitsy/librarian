@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
@@ -11,6 +13,41 @@ use tracing::{error, info, warn};
 use crate::calibre::{file_mtime_and_size, Book, BookFormat};
 use crate::config::Config;
 use crate::state::StateStore;
+
+const WORK_PREFIX: &str = ".tmp-";
+
+/// The folder of one conversion inside the PDF cache. It is deleted with everything in it when the
+/// conversion ends in any way, because converters also put temporary files next to their output.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn create(cache_dir: &Path, book_id: i64) -> std::io::Result<Self> {
+        let dir = cache_dir.join(format!("{WORK_PREFIX}{book_id}"));
+        remove(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        remove(&self.0);
+    }
+}
+
+fn remove(path: &Path) {
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            warn!(%error, path = %path.display(), "cannot remove a temporary file");
+        }
+        _ => {}
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum ConversionState {
@@ -32,6 +69,15 @@ pub struct PdfConverter {
 
 impl PdfConverter {
     pub fn new(config: Config, state: StateStore) -> Self {
+        // Left behind if Librarian was stopped during a conversion.
+        if let Ok(entries) = std::fs::read_dir(&config.pdf_cache_dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(WORK_PREFIX) {
+                    remove(&entry.path());
+                }
+            }
+        }
+
         let permits = config.max_concurrent_conversions.max(1);
         Self {
             config,
@@ -158,16 +204,12 @@ impl PdfConverter {
         source_path: &Path,
     ) -> Result<PathBuf> {
         let (source_mtime, source_size) = file_mtime_and_size(source_path)?;
-        tokio::fs::create_dir_all(&self.config.pdf_cache_dir).await?;
+        let work_dir = WorkDir::create(&self.config.pdf_cache_dir, book_id)
+            .context("cannot write to the PDF cache")?;
 
         let final_name = format!("{book_id}.pdf");
         let final_path = self.config.pdf_cache_dir.join(&final_name);
-        let tmp_path = self
-            .config
-            .pdf_cache_dir
-            .join(format!(".tmp-{book_id}-{}.pdf", std::process::id()));
-
-        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let tmp_path = work_dir.0.join(&final_name);
 
         let mut cmd = match fmt.format.as_str() {
             "DJVU" => {
@@ -196,30 +238,38 @@ impl PdfConverter {
             other => bail!("unsupported format for automatic PDF conversion: {other}"),
         };
 
-        cmd.kill_on_drop(true);
-        let timeout = Duration::from_secs(self.config.conversion_timeout_secs);
-        let output = tokio::time::timeout(timeout, cmd.output())
-            .await
-            .with_context(|| {
-                format!(
-                    "conversion timed out after {}s",
-                    self.config.conversion_timeout_secs
-                )
-            })?
-            .with_context(|| {
-                format!(
-                    "failed to spawn converter for {} (check DDJVU_BIN/MUTOOL_BIN/PS2PDF_BIN)",
-                    fmt.format
-                )
-            })?;
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn converter for {} (check DDJVU_BIN/MUTOOL_BIN/PS2PDF_BIN)",
+                fmt.format
+            )
+        })?;
+        let mut pipe = child.stderr.take().expect("stderr is piped");
+        let mut stderr = Vec::new();
+        let finished = async {
+            pipe.read_to_end(&mut stderr).await?;
+            child.wait().await
+        };
+        let limit = self.config.conversion_timeout_secs;
+        let status = match tokio::time::timeout(Duration::from_secs(limit), finished).await {
+            Ok(status) => status?,
+            Err(_) => {
+                // Wait until it is gone, or it could still be writing while its files are deleted.
+                let _ = child.kill().await;
+                bail!("conversion timed out after {limit}s");
+            }
+        };
 
-        if !output.status.success() {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
             let snippet: String = stderr.trim().chars().take(400).collect();
             bail!(
                 "converter exited with status {}: {}",
-                output.status,
+                status,
                 if snippet.is_empty() {
                     "no stderr output"
                 } else {
@@ -232,7 +282,6 @@ impl PdfConverter {
             .await
             .context("converter did not produce an output PDF")?;
         if pdf_meta.len() == 0 {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
             bail!("converter produced an empty PDF file");
         }
 
@@ -260,6 +309,7 @@ impl PdfConverter {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::test_support::{TestApp, SAMPLE_PDF};
 
     #[tokio::test]
@@ -273,5 +323,53 @@ mod tests {
         std::fs::write(app.dir.join(source), &edited).unwrap();
         app.wait_until_converted(2).await;
         assert_eq!(app.get("/books/2/file.pdf").await.body, edited);
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(dir).unwrap();
+        let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.collect()
+    }
+
+    #[tokio::test]
+    async fn a_conversion_that_times_out_leaves_no_files_behind() {
+        let stuck = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/stuck-converter.sh"
+        );
+        let app = TestApp::new(&[("PS2PDF_BIN", stuck)]);
+        let mut config = app.state.config.clone();
+        config.conversion_timeout_secs = 1;
+        let cache = config.pdf_cache_dir.clone();
+        let converter = PdfConverter::new(config, app.state.state.clone());
+        let book = app.state.catalog.snapshot().get_book(2).unwrap().clone();
+
+        converter.ensure_started(&book);
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Some(ConversionState::Failed { error, .. }) = converter.status(&book) {
+                assert_eq!(error, "conversion timed out after 1s");
+                assert_eq!(names_in(&cache), [""; 0]);
+                return;
+            }
+        }
+        panic!("the conversion did not time out");
+    }
+
+    #[test]
+    fn removes_what_an_interrupted_conversion_left_behind() {
+        let app = TestApp::new(&[]);
+        let cache = &app.state.config.pdf_cache_dir;
+        std::fs::create_dir_all(cache.join(".tmp-7")).unwrap();
+        for file in [
+            ".tmp-7/7.pdf",
+            ".tmp-8-1.pdf",
+            ".tmp-8-1.pdf.4rT9xq",
+            "9.pdf",
+        ] {
+            std::fs::write(cache.join(file), SAMPLE_PDF).unwrap();
+        }
+        PdfConverter::new(app.state.config.clone(), app.state.state.clone());
+        assert_eq!(names_in(cache), ["9.pdf"]);
     }
 }
