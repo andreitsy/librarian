@@ -9,6 +9,7 @@ See [DESIGN.md](DESIGN.md) for the full architecture, database schema, conversio
 - **Fully parametrized & portable**: Every path (`CALIBRE_DIR`, `DATA_DIR`, `PDF_CACHE_DIR`, `COVER_CACHE_DIR`, `STATE_DB_PATH`, `STATIC_DIR`, `PDFJS_DIR`), network interface (`LIBRARIAN_BIND_IP`), host/container/Tailscale port (`LIBRARIAN_PORT`, `LIBRARIAN_CONTAINER_PORT`, `TAILSCALE_PORT`), URL subpath (`BASE_PATH`), and converter binary/limit is configurable via CLI flags, environment variables, or `.env`.
 - **Read-only Calibre integration**: Mounts your Calibre folder `:ro` and reads `metadata.db` in SQLite immutable/read-only mode (safe with synced folders like Syncthing/Nextcloud/Dropbox; auto-reloads when `metadata.db` changes).
 - **Full Mozilla PDF.js viewer + Native Browser Tab**: Full TOC/outline, text search, thumbnails, two-page book spreads, dark/sepia filter, mobile support, and automatic page-progress saving — plus a 1-click **Raw PDF** link that opens the current page in the browser's own viewer (`<BASE_PATH>/books/{id}/file.pdf#page=N`).
+- **Annotations that leave the library alone**: Highlight, write and draw with the viewer's own tools. Changes are saved as you go (or with `Ctrl+S`) into a copy under `DATA_DIR/annotated`. The book's page lets you download the annotated PDF or go back to the original.
 - **Unified PDF reading for all books**: Native HTTP `Range` (`206 Partial Content`) streaming for PDFs, plus on-demand cached conversion to PDF for `DJVU` (`ddjvu`), `EPUB` & `FB2` (`mutool`), and `PS` (`ps2pdf`).
 - **Pure Rust SSR + HTMX**: Single compiled binary (`Axum` + `Askama` + `rusqlite`), zero Node.js/npm build pipeline, and zero external CDN requests.
 
@@ -51,7 +52,7 @@ Settings resolve in the following order (highest to lowest):
 | `TAILSCALE_PORT` | `${LIBRARIAN_PORT}` | HTTPS port published on Tailscale Serve |
 | `CALIBRE_DIR` | `./calibre` | Host path to any Calibre library directory (mounted `:ro`) |
 | `CALIBRE_METADATA_DB` | `<CALIBRE_DIR>/metadata.db` | Optional custom path to `metadata.db` (native mode / `CONTAINER_METADATA_DB` in Docker) |
-| `DATA_DIR` | `./data` | Writable directory for `state.db` and default caches. Use a separate one for each library: books are identified by their Calibre number |
+| `DATA_DIR` | `./data` | Writable directory for `state.db`, annotated PDFs and default caches. Use a separate one for each library: books are identified by their Calibre number |
 | `STATE_DB_PATH` | `<DATA_DIR>/state.db` | Writable SQLite file path (native mode / `CONTAINER_STATE_DB_PATH` in Docker) |
 | `PDF_CACHE_DIR` | `<DATA_DIR>/pdf-cache` | Host/process directory for converted PDFs (can be placed on separate storage) |
 | `COVER_CACHE_DIR` | `<DATA_DIR>/cover-cache` | Host/process directory for covers of your own: `{book_id}.jpg` is shown for a book without a cover in Calibre. Librarian does not write to it |
@@ -84,6 +85,10 @@ cp .env.example .env
 # Or pointing at any other library and port without Tailscale:
 ./start.sh --calibre-dir /srv/other-calibre-lib --data-dir /var/lib/librarian --bind-ip 0.0.0.0 --port 9090 --no-tailscale
 ```
+
+### Backup
+
+Everything you add is in `DATA_DIR`. Back up `state.db*` and `annotated/`, ideally while Librarian is stopped. The caches are rebuilt when needed.
 
 ### Native Rust Binary (development)
 

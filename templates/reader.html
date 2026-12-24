@@ -46,6 +46,8 @@
                 <button type="button" class="btn btn-ghost btn-xs filter-mode-btn" data-mode="night">Night</button>
             </div>
 
+            <button type="button" id="save-btn" class="btn btn-ghost btn-xs" hidden></button>
+
             <button type="button" id="bookmarks-toggle-btn" class="btn btn-ghost btn-xs" title="Bookmarks">Bookmarks ({{ bookmarks.len() }})</button>
 
             {% call ui::favorite_button(base_path, book_id, is_favorite, "reader") %}
@@ -62,15 +64,21 @@
     </header>
 
     <main class="reader-stage">
+        <div id="conflict-notice" class="reader-notice" role="alert" hidden>
+            <span>This book was annotated somewhere else after you opened it here.</span>
+            <button type="button" id="conflict-reload" class="btn btn-ghost btn-xs">Open that version, drop my changes</button>
+            <button type="button" id="conflict-keep" class="btn btn-ghost btn-xs">Keep mine, replace that version</button>
+        </div>
+
         {% if pdfjs_available %}
         <iframe id="pdfjs-frame"
                 class="pdfjs-frame"
                 data-src="{{ pdfjs_iframe_url }}"
                 title="{{ title }}"></iframe>
         {% else %}
-        <div class="pdfjs-fallback-banner">
-            Mozilla PDF.js static files were not found in <code>PDFJS_DIR</code>; using browser native PDF frame.
-            Run <code>./scripts/fetch-pdfjs.sh</code> (or run via Docker) for full PDF.js + auto page tracking.
+        <div class="reader-notice">
+            <span>Mozilla PDF.js static files were not found in <code>PDFJS_DIR</code>; using browser native PDF frame.
+            Run <code>./scripts/fetch-pdfjs.sh</code> (or run via Docker) for full PDF.js + auto page tracking.</span>
         </div>
         <iframe id="pdfjs-frame"
                 class="pdfjs-frame"
@@ -101,6 +109,7 @@
         </aside>
     </main>
 
+    <script src="{{ base_path }}/static/js/annotations.js" defer></script>
     <script src="{{ base_path }}/static/js/reader.js" defer></script>
 </body>
 </html>

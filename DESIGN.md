@@ -108,6 +108,7 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 | `reading_progress` | book | Current page, number of pages, zoom, finished flag, time of the last change, UUID of the book |
 | `bookmarks` | bookmark | Book, page, label, when it was added |
 | `favorites` | favorite book | When it was added |
+| `annotated_pdfs` | annotated book | UUID of the book; format, modification time and size of the file that was annotated |
 | `pdf_cache` | converted book | Format, modification time and size of its source; name and size of the PDF; when it was last opened |
 
 ### 3.3 Disk Cache Directories (`/data`)
@@ -115,6 +116,7 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 ```text
 /data/
 ├── state.db              # Reading progress, bookmarks, favorites, cache index
+├── annotated/            # Annotated copies of books: {book_id}.pdf
 ├── pdf-cache/            # Converted non-PDF books: {book_id}.pdf
 └── cover-cache/          # Optional covers of your own: {book_id}.jpg (Librarian only reads them)
 ```
@@ -124,15 +126,29 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 
 ---
 
+### 3.4 Annotated Copies
+
+Highlights, text, drawings and images added in the reader are saved into a copy of the PDF, `/data/annotated/{id}.pdf`. The library and `pdf-cache/` stay as they are. While a copy exists, `/books/{id}/file.pdf` serves it.
+
+- **Saving** (`static/js/annotations.js`): PDF.js returns the file as it was opened, followed by a section with the changes. Only that section is uploaded, so annotating a 270 MB book sends a few kilobytes. This happens shortly after a change, on `Ctrl+S`, with the Save button, and when the tab is hidden. A drawing in progress waits until it is finished or saved explicitly.
+- **Versions**: An upload names the version of the PDF it is based on (modification time and size). If another tab or device has saved in the meantime, the server answers `409` and the reader asks which version to keep.
+- **Safety**: The new copy is written to a temporary file, checked, flushed to disk and renamed over the old one.
+- **Caching**: The reader opens `file.pdf?v={version}`, which browsers may keep for good. Without the right `v`, they have to ask every time.
+- **Going back**: When the last annotation is removed, so is the copy. "Discard" on the book's page removes both at once. If the original has been replaced since, that page says so.
+
+---
+
 ## 4. Non-PDF → PDF Conversion Pipeline
 
 When a user opens `/read/{id}`:
 
-1. **Native PDF exists** (`PDF` in `book.formats`):
+1. **Annotated copy exists**:
+   - Reader loads immediately; `/books/{id}/file.pdf` streams `/data/annotated/{id}.pdf`.
+2. **Native PDF exists** (`PDF` in `book.formats`):
    - Reader loads immediately; `/books/{id}/file.pdf` streams the original PDF directly from `/calibre/...`.
-2. **Cached converted PDF exists** (and matches source `mtime` + `size`):
+3. **Cached converted PDF exists** (and matches source `mtime` + `size`):
    - Reader loads immediately; `/books/{id}/file.pdf` streams `/data/pdf-cache/{id}.pdf`.
-3. **Needs conversion** (`DJVU` > `EPUB` > `FB2` > `PS` priority order):
+4. **Needs conversion** (`DJVU` > `EPUB` > `FB2` > `PS` priority order):
    - `/read/{id}` renders a clean HTMX conversion interstitial ("Converting to PDF…") that polls `GET /read/{id}/status` every 1s and auto-transitions into the PDF.js reader as soon as conversion finishes.
    - **Single-flight deduplication**: A shared job map (`Mutex<HashMap<BookId, ConversionState>>`) ensures concurrent requests for the same book share one conversion subprocess, guarded by a global semaphore (`MAX_CONCURRENT_CONVERSIONS=2`) so host CPU/RAM stay bounded.
    - **Atomic output**: Subprocess writes into a folder of its own, `/data/pdf-cache/.tmp-{n}/`, and the PDF is atomically `rename()`d to `/data/pdf-cache/{id}.pdf` on exit code `0`. The folder is always deleted afterwards, or at the next start.
@@ -167,6 +183,7 @@ When a user opens `/read/{id}`:
 | Method & Path | Description |
 | --- | --- |
 | `GET /books/{id}/file.pdf` | Full RFC 7233 `Range` (`206 Partial Content`, `Accept-Ranges: bytes`, `Last-Modified`) async file streaming (`tower_http::services::ServeFile`), never compressed. PDF.js shows the first page without downloading an entire 100 MB textbook upfront. |
+| `GET /books/{id}/annotated.pdf` | Downloads the annotated copy as "Title (annotated).pdf" |
 | `GET /books/{id}/cover` | Serves Calibre `cover.jpg`, `{id}.jpg` from `COVER_CACHE_DIR`, or a crisp deterministic SVG book cover if none exists, with `Cache-Control: public, max-age=86400`. |
 | `GET /books/{id}/download/{fmt}` | Downloads original file (`PDF`, `DJVU`, `EPUB`, `FB2`, `MOBI`, `DOC`, `PS`) with clean filename. |
 
@@ -178,6 +195,9 @@ When a user opens `/read/{id}`:
 | `POST /api/books/{id}/finished` | Mark as finished or unfinished (returns the updated HTMX button) |
 | `POST /api/books/{id}/bookmarks` | Add bookmark `{ page, label }`; `DELETE /api/bookmarks/{bookmark_id}` removes it |
 | `POST /api/books/{id}/favorite` | Toggle favorite status (returns updated HTMX star button) |
+| `PUT /api/books/{id}/annotated.pdf` | Save annotations: keep the first `offset` bytes of version `base` and append the body. Answers with the new version, or `409` and the current one |
+| `DELETE /api/books/{id}/annotated.pdf` | Discard the annotated copy |
+| `GET /api/books/{id}/pdf-version` | Version of the PDF that `/books/{id}/file.pdf` serves now |
 | `GET /healthz` | Lightweight `200 OK` (`ok`) for Docker `HEALTHCHECK` and `start.sh` readiness loop |
 | `GET /api/status` | Detailed JSON telemetry (`status`, `books_total`, `formats`, `in_progress_count`, `cached_pdfs`, `cache_bytes`, `calibre_readable`, `catalog_loaded_at`) |
 
@@ -191,6 +211,7 @@ When a user opens `/read/{id}`:
 - `tower-http` (`0.6`) — `ServeDir`, `ServeFile` (native HTTP `Range` + `206` support!), `CompressionLayer`, `TraceLayer`
 - `askama` (`0.12`) — Compile-time type-checked HTML templates (zero runtime template parsing overhead)
 - `rusqlite` (`0.32`, `bundled`) — Bundled modern SQLite C library (no host `libsqlite3` mismatch; supports `SQLITE_OPEN_READ_ONLY` URI flags and `WAL` mode)
+- `http-body-util` — Reads uploads piece by piece
 - `serde` + `serde_json` — API payloads & `/api/status` telemetry
 - `tracing` + `tracing-subscriber` — Structured container logs (`docker logs librarian`)
 - `anyhow` — Clean error handling
@@ -214,6 +235,7 @@ librarian/
 │   ├── config.rs           # Environment variable config parser
 │   ├── calibre.rs          # Read-only metadata.db loader, mtime watcher, search/filter engine
 │   ├── state.rs            # Writable state.db (reading progress, bookmarks, favorites, cache index)
+│   ├── annotations.rs      # Annotated copies, and which PDF a book opens with
 │   ├── converter.rs        # Single-flight async DJVU/EPUB/FB2/PS -> PDF conversion pipeline
 │   ├── covers.rs           # Deterministic SVG cover for books without one
 │   ├── temp_files.rs       # Temporary files that never outlive their purpose
@@ -222,6 +244,7 @@ librarian/
 │   └── routes/
 │       ├── mod.rs          # Router assembly
 │       ├── pages.rs        # Askama SSR + HTMX handlers (library, facets, details, reader shell)
+│       ├── annotations.rs  # Saving and discarding annotations
 │       ├── files.rs        # Range-capable PDF streamer, cover endpoint, original format downloads
 │       └── api.rs          # Progress sync, bookmarks, favorites, /healthz, /api/status
 ├── templates/              # Askama HTML templates (base.html, index.html, partials/book_grid.html, reader.html, ...)
@@ -229,6 +252,8 @@ librarian/
     ├── css/app.css         # Clean responsive dark/light bookshelf & reader chrome
     ├── js/htmx.min.js      # Vendored HTMX (no external CDN dependency on tailnet/offline)
     ├── js/reader.js        # PDF.js eventBus integration (resume page, auto-save progress, bookmarks, dark mode)
+    ├── js/annotations.js   # Saves what is highlighted, written and drawn in PDF.js
+    ├── js/local-time.js    # Shows times in the reader's time zone
     └── pdfjs/              # Official Mozilla PDF.js prebuilt viewer (populated in Docker build / scripts/fetch-pdfjs.sh)
 ```
 
