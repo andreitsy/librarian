@@ -6,6 +6,7 @@
 
     const basePath = shell.dataset.basePath || "";
     const bookId = Number(shell.dataset.bookId);
+    const bookUuid = shell.dataset.bookUuid || "";
     const rawPdfUrl = shell.dataset.rawPdfUrl || "";
     const initialPageFromServer = Math.max(1, Number(shell.dataset.initialPage || "1"));
     const initialZoom = shell.dataset.initialZoom || "page-width";
@@ -47,6 +48,7 @@
             current_page: currentPage,
             total_pages: totalPages,
             zoom: String(currentZoom || "page-width"),
+            book_uuid: bookUuid,
         };
     }
 
@@ -262,7 +264,7 @@
             fetch(`${basePath}/api/books/${bookId}/bookmarks`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ page: currentPage, label }),
+                body: JSON.stringify({ page: currentPage, label, book_uuid: bookUuid }),
             })
                 .then((res) => (res.ok ? res.json() : null))
                 .then((bm) => {

@@ -23,23 +23,25 @@
 
 {# A form for a new note, and the notes there are. Each one is saved, changed or deleted by itself, so
    that this doesn't discard what is being typed in another form. #}
-{% macro notes(base_path, book_id, notes) %}
+{% macro notes(base_path, book_id, book_uuid, notes) %}
 <form id="new-note"
       class="note-form"
+      autocomplete="off"
       hx-post="{{ base_path }}/books/{{ book_id }}/notes"
       hx-trigger="submit, keydown[(ctrlKey||metaKey)&&key=='Enter']"
       hx-target="next .note-list"
       hx-swap="beforeend"
       hx-sync="this:drop"
       hx-on::after-request="if (event.detail.successful) this.reset()">
+    <input type="hidden" name="book_uuid" value="{{ book_uuid }}" autocomplete="off">
     {% call note_fields("", "") %}
 </form>
 <div class="note-list">
-    {% for note in notes %}{% call note(base_path, book_id, note) %}{% endfor %}
+    {% for note in notes %}{% call note(base_path, book_id, book_uuid, note) %}{% endfor %}
 </div>
 {% endmacro %}
 
-{% macro note(base_path, book_id, note) %}
+{% macro note(base_path, book_id, book_uuid, note) %}
 <article class="note" style="order: {{ note.position() }}">
     <header class="note-head">
         {% match note.page %}
@@ -51,7 +53,7 @@
                 class="bm-del"
                 title="Delete note"
                 aria-label="Delete note"
-                hx-delete="{{ base_path }}/books/{{ book_id }}/notes/{{ note.id }}"
+                hx-delete="{{ base_path }}/books/{{ book_id }}/notes/{{ note.id }}?seen={{ note.seen() }}&amp;uuid={{ crate::time_util::url_encode(book_uuid) }}"
                 hx-confirm="Delete this note?"
                 hx-target="closest .note"
                 hx-swap="delete">✕</button>
@@ -60,12 +62,14 @@
     <details class="note-edit">
         <summary>Edit</summary>
         <form class="note-form"
+              autocomplete="off"
               hx-put="{{ base_path }}/books/{{ book_id }}/notes/{{ note.id }}"
               hx-trigger="submit, keydown[(ctrlKey||metaKey)&&key=='Enter']"
               hx-target="closest .note"
               hx-swap="outerHTML"
               hx-sync="this:drop">
-            <input type="hidden" name="seen" value="{{ note.updated_at }}">
+            <input type="hidden" name="seen" value="{{ note.seen() }}" autocomplete="off">
+            <input type="hidden" name="book_uuid" value="{{ book_uuid }}" autocomplete="off">
             {% match note.page %}
             {% when Some with (page) %}{% call note_fields(note.body, page) %}
             {% when None %}{% call note_fields(note.body, "") %}
@@ -76,9 +80,9 @@
 {% endmacro %}
 
 {% macro note_fields(body, page) %}
-<textarea name="body" rows="4" required placeholder="Write a note. **Markdown** works." aria-label="Note">{{ body }}</textarea>
+<textarea name="body" rows="4" required autocomplete="off" placeholder="Write a note. **Markdown** works." aria-label="Note">{{ body }}</textarea>
 <div class="btn-row">
-    <label class="note-page-field">Page <input type="text" name="page" value="{{ page }}" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="–" title="A page number, or nothing for a note on the whole book"></label>
+    <label class="note-page-field">Page <input type="text" name="page" value="{{ page }}" autocomplete="off" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="–" title="A page number, or nothing for a note on the whole book"></label>
     <button type="submit" class="btn btn-primary btn-sm" title="Ctrl+Enter">Save Note</button>
 </div>
 {% endmacro %}

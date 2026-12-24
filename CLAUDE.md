@@ -9,7 +9,7 @@ Librarian is a self-hosted web library and PDF reader for an existing Calibre li
 Milestones 1–3 are implemented:
 - Read-only hot-reloading Calibre catalog (`src/calibre.rs`), Askama + HTMX library UI (`src/routes/pages.rs`, `templates/`), SVG cover fallback (`src/covers.rs`), Range-capable PDF streaming (`src/routes/files.rs`), and Mozilla PDF.js reader bridge (`static/js/reader.js`).
 - Writable SQLite state store (`src/state.rs`) for reading progress, bookmarks, favorites, and LRU PDF cache tracking.
-- Single-flight on-demand non-PDF → PDF converter (`src/converter.rs`) supporting `DJVU` (`ddjvu`), `EPUB`/`FB2` (`mutool`), and `PS` (`ps2pdf`).
+- Single-flight on-demand non-PDF → PDF converter (`src/converter.rs`) supporting `DJVU` (`ddjvu`, preserving DjVu outlines via `djvused` and `gs` in `src/djvu_outline.rs`), `EPUB`/`FB2` (`mutool`), and `PS` (`ps2pdf`).
 - Annotations made in the reader, saved into copies of the books (`src/annotations.rs`, `static/js/annotations.js`).
 - Markdown notes on books and pages (`src/routes/notes.rs`, `src/markdown.rs`).
 - Editable metadata, laid over Calibre's (`src/metadata.rs`, `src/routes/metadata.rs`).
@@ -44,9 +44,9 @@ cargo fmt                               # also changes unrelated lines: not all 
 ### Overview
 
 - **Catalog** (`src/calibre.rs`): `metadata.db` is loaded into an in-memory `Arc<RwLock<CatalogSnapshot>>` that reloads transparently when the file's `(mtime, size)` changes. While the file can't be read, the last known books stay available and `readable` is false. Search and facet filtering run in memory on the snapshot. Its books already have the metadata that was edited in Librarian; `get_original` returns a book as it is in Calibre.
-- **App state** (`src/state.rs`): progress, bookmarks, notes, edited metadata, favorites, and the converted PDF cache index live in Librarian's own SQLite database (`STATE_DB_PATH`, WAL mode).
-- **Reading & conversion** (`src/routes/files.rs`, `src/converter.rs`): every readable format streams as `/books/{id}/file.pdf` with HTTP Range (`206 Partial Content`) support. Native PDFs stream directly from `CALIBRE_DIR`; `DJVU`, `EPUB`, `FB2`, and `PS` convert on demand into `PDF_CACHE_DIR` with per-book single-flight deduplication, `MAX_CONCURRENT_CONVERSIONS` concurrency limit, atomic temp-file rename, and LRU eviction (`MAX_PDF_CACHE_MIB`).
-- **Annotations** (`src/annotations.rs`, `static/js/annotations.js`): the reader saves into `DATA_DIR/annotated/{id}.pdf`. PDF.js appends its changes to the file, and only that part is uploaded. It needs the whole book for that and never repeats a failed request, so `static/js/loading.js` wraps the viewer's `fetch`. `AppState::readable_pdf` decides which PDF a book opens with (annotated copy, native PDF or conversion), so use it rather than looking for the file. The PDF's version is part of its URL; that is what lets browsers cache books without ever showing an outdated one.
+- **App state** (`src/state.rs`): progress, bookmarks, notes, edited metadata, favorites, and the converted PDF cache index live in Librarian's own SQLite database (`STATE_DB_PATH`, WAL mode with `PRAGMA synchronous = FULL`, migrated via `PRAGMA user_version`). User data is keyed by `(book_id, book_uuid)`.
+- **Reading & conversion** (`src/routes/files.rs`, `src/converter.rs`): every readable format streams as `/books/{id}/file.pdf` with HTTP Range (`206 Partial Content`) support. Native PDFs stream directly from `CALIBRE_DIR`; `DJVU`, `EPUB`, `FB2`, and `PS` convert on demand into `PDF_CACHE_DIR` with per-book single-flight deduplication, `MAX_CONCURRENT_CONVERSIONS` concurrency limit, atomic temp-file rename, and LRU eviction (`MAX_PDF_CACHE_MIB`). DjVu conversions also preserve native outlines (`NAVM`) via `djvused` and Ghostscript `pdfmark` (`src/djvu_outline.rs`), falling back cleanly without outlines if those tools fail or are missing.
+- **Annotations** (`src/annotations.rs`, `static/js/annotations.js`): the reader saves into `DATA_DIR/annotated/{id}-{uuid}.pdf`. PDF.js appends its changes to the file, and only that part is uploaded. It needs the whole book for that and never repeats a failed request, so `static/js/loading.js` wraps the viewer's `fetch`. `AppState::readable_pdf` decides which PDF a book opens with (annotated copy, native PDF or conversion), so use it rather than looking for the file. The PDF's version is part of its URL; that is what lets browsers cache books without ever showing an outdated one. Opt-in write-back into the Calibre library (`ANNOTATION_WRITE_BACK`, off by default) only overwrites the library's PDF when the annotated copy starts with all of it, or after backing up the library's present PDF into `DATA_DIR/library-backups/`.
 
 ### Constraints
 
@@ -71,7 +71,7 @@ Adding a setting means updating:
 In Docker, some variable names mean different things on each side. In `.env`, `CALIBRE_DIR`, `DATA_DIR` and the cache directories are host paths for bind mounts; Compose sets the in-container values from `CONTAINER_*` variables. As a result:
 
 - `STATE_DB_PATH` and `CALIBRE_METADATA_DB` in `.env` do nothing in Docker. Use `CONTAINER_STATE_DB_PATH` and `CONTAINER_METADATA_DB`.
-- `DDJVU_BIN`, `MUTOOL_BIN` and `PS2PDF_BIN` are passed through unchanged, so they must be valid paths inside the image.
+- `DDJVU_BIN`, `DJVUSED_BIN`, `GS_BIN`, `MUTOOL_BIN` and `PS2PDF_BIN` are passed through unchanged, so they must be valid paths inside the image.
 
 ### Routing and assets
 

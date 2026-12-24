@@ -49,6 +49,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let media = Router::new()
         .route("/books/{id}/file.pdf", get(files::stream_pdf))
         .route("/books/{id}/annotated.pdf", get(files::download_annotated))
+        .route("/books/{id}/backups/{filename}", get(files::download_backup))
         .route("/books/{id}/cover", get(files::serve_cover))
         .route("/books/{id}/download/{format}", get(files::download_original));
 
@@ -87,6 +88,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/books/{id}/annotated.pdf",
             put(annotations::save).delete(annotations::discard),
+        )
+        .route(
+            "/api/books/{id}/annotated.pdf/write-back",
+            post(annotations::write_back),
         )
         .route("/api/books/{id}/pdf-version", get(annotations::version))
         .route(

@@ -70,6 +70,7 @@ Settings resolve in the following order (highest to lowest):
 | `DDJVU_BIN` / `DDJVU_QUALITY` | `ddjvu` / `85` | `ddjvu` executable path and JPEG quality (`1`–`100`) |
 | `DJVUSED_BIN` / `GS_BIN` | `djvused` / `gs` | `djvused` and Ghostscript executables used to preserve DjVu outlines in converted PDFs |
 | `MUTOOL_BIN` / `PS2PDF_BIN` | `mutool` / `ps2pdf` | `mutool` and `ps2pdf` executable paths |
+| `ANNOTATION_WRITE_BACK` | `false` | Opt-in button on book pages to write annotated PDFs back into the Calibre library (also requires mounting `CALIBRE_DIR` writable) |
 | `RUST_LOG` | `librarian=info,tower_http=info` | Log levels. `librarian=debug,tower_http=debug` also logs every request |
 
 ## Quickstart
@@ -93,7 +94,7 @@ cp .env.example ~/.config/librarian/.env
 
 ### Backup
 
-Everything you add is in `DATA_DIR`. Back up `state.db*` and `annotated/`, ideally while Librarian is stopped. The caches are rebuilt when needed.
+Everything you add is in `DATA_DIR`. Back up `state.db*`, `annotated/`, and (if write-back is used) `library-backups/`, ideally while Librarian is stopped. The caches are rebuilt when needed.
 
 ### Native Rust Binary (development)
 

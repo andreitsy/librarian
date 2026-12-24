@@ -33,6 +33,7 @@ services:
       GS_BIN: "${GS_BIN:-gs}"
       MUTOOL_BIN: "${MUTOOL_BIN:-mutool}"
       PS2PDF_BIN: "${PS2PDF_BIN:-ps2pdf}"
+      ANNOTATION_WRITE_BACK: "${ANNOTATION_WRITE_BACK:-0}"
       RUST_LOG: "${RUST_LOG:-librarian=info,tower_http=info}"
     volumes:
       # If the library is missing, such as on an unmounted drive, don't start. The short form

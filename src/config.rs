@@ -59,6 +59,10 @@ pub struct Config {
     pub mutool_bin: PathBuf,
     /// Path/name of `ps2pdf` binary (for PS -> PDF).
     pub ps2pdf_bin: PathBuf,
+
+    /// Allow writing an annotated copy back over the book's PDF in the Calibre library, on request.
+    /// Off by default: the library stays strictly read-only.
+    pub annotation_write_back: bool,
 }
 
 pub enum CliAction {
@@ -108,6 +112,10 @@ impl Config {
             "  --gs-bin <PATH>                  Ghostscript executable [env: GS_BIN, default: gs]",
             "  --mutool-bin <PATH>              mutool executable [env: MUTOOL_BIN, default: mutool]",
             "  --ps2pdf-bin <PATH>              ps2pdf executable [env: PS2PDF_BIN, default: ps2pdf]",
+            "",
+            "LIBRARY WRITE-BACK:",
+            "  --annotation-write-back <BOOL>   Offer to write annotated PDFs into the Calibre library;",
+            "                                   needs a writable library [env: ANNOTATION_WRITE_BACK, default: false]",
             "  -h, --help                       Print this help text",
         ]
         .join("\n")
@@ -153,6 +161,7 @@ impl Config {
                     | "--gs-bin"
                     | "--mutool-bin"
                     | "--ps2pdf-bin"
+                    | "--annotation-write-back"
             );
             if !known {
                 bail!("unknown argument '{arg}' (run with --help for usage)");
@@ -287,6 +296,11 @@ impl Config {
             pick("--ps2pdf-bin", &["PS2PDF_BIN"]).unwrap_or_else(|| "ps2pdf".to_string()),
         );
 
+        let annotation_write_back = pick("--annotation-write-back", &["ANNOTATION_WRITE_BACK"])
+            .map(|v| parse_bool(&v, "ANNOTATION_WRITE_BACK"))
+            .transpose()?
+            .unwrap_or(false);
+
         Ok(CliAction::Run(Self {
             bind_addr,
             base_path,
@@ -309,7 +323,16 @@ impl Config {
             gs_bin,
             mutool_bin,
             ps2pdf_bin,
+            annotation_write_back,
         }))
+    }
+}
+
+fn parse_bool(raw: &str, name: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => bail!("invalid boolean value '{other}' for {name} (expected true or false)"),
     }
 }
 
@@ -355,6 +378,26 @@ mod tests {
         assert_eq!(cfg.cover_cache_dir, PathBuf::from("./data/cover-cache"));
         assert_eq!(cfg.static_dir, PathBuf::from("./static"));
         assert_eq!(cfg.pdfjs_dir, PathBuf::from("./static/pdfjs"));
+        assert!(!cfg.annotation_write_back, "the library stays read-only by default");
+    }
+
+    #[test]
+    fn annotation_write_back_is_opt_in() {
+        let mut env = HashMap::new();
+        env.insert("ANNOTATION_WRITE_BACK".into(), "yes".into());
+        let CliAction::Run(cfg) = Config::from_args_and_env(&[], &env).unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(cfg.annotation_write_back);
+
+        let args = vec!["--annotation-write-back=false".to_string()];
+        let CliAction::Run(cfg) = Config::from_args_and_env(&args, &env).unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(!cfg.annotation_write_back);
+
+        env.insert("ANNOTATION_WRITE_BACK".into(), "maybe".into());
+        assert!(Config::from_args_and_env(&[], &env).is_err());
     }
 
     #[test]

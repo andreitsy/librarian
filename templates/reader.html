@@ -23,11 +23,13 @@
             id="reader-shell"
             data-base-path="{{ base_path }}"
             data-book-id="{{ book_id }}"
+            data-book-uuid="{{ book_uuid }}"
             data-initial-page="{{ initial_page }}"
             data-initial-zoom="{{ initial_zoom }}"
             data-raw-pdf-url="{{ raw_pdf_url }}"
             data-pdf-version="{{ pdf_version }}"
             data-pdf-source="{{ pdf_source }}"
+            data-pdf-size="{{ pdf_size }}"
             data-annotated="{{ annotated }}">
         <div class="reader-left">
             <a class="btn btn-ghost btn-xs" href="{{ base_path }}/">← Library</a>
@@ -67,9 +69,14 @@
     </header>
 
     <main class="reader-stage">
+        <div id="large-pdf-notice" class="reader-notice" role="status" hidden>
+            <span>This PDF is too large for saving annotations in the browser. You can still read it and write Notes in the sidebar.</span>
+        </div>
+
         <div id="conflict-notice" class="reader-notice" role="alert" hidden>
             <span>This book was changed or annotated somewhere else after you opened it here.
-                <span id="conflict-incomplete" hidden>It was not completely loaded at that time, so your annotations can't be saved.</span></span>
+                <span id="conflict-incomplete" hidden>It was not completely loaded at that time, so your annotations can't be saved.</span>
+                <span id="conflict-wrong-book" hidden>This number now refers to another book in the library, so your annotations can't be saved here.</span></span>
             <button type="button" id="conflict-reload" class="btn btn-ghost btn-xs">Open that version, drop my changes</button>
             <button type="button" id="conflict-keep" class="btn btn-ghost btn-xs">Keep mine, replace that version</button>
         </div>
@@ -92,7 +99,7 @@
                     <strong>Notes</strong>
                     <button type="button" class="icon-btn drawer-close" aria-label="Close">✕</button>
                 </div>
-                {% call ui::notes(base_path, book_id, notes) %}
+                {% call ui::notes(base_path, book_id, book_uuid, notes) %}
             </aside>
 
             <aside id="bookmarks-drawer" class="reader-drawer" hidden>
@@ -100,8 +107,8 @@
                     <strong>Bookmarks</strong>
                     <button type="button" class="icon-btn drawer-close" aria-label="Close">✕</button>
                 </div>
-                <form id="bookmark-form" class="bookmark-form">
-                    <input type="text" id="bookmark-label-input" placeholder="Note for current page (optional)…">
+                <form id="bookmark-form" class="bookmark-form" autocomplete="off">
+                    <input type="text" id="bookmark-label-input" autocomplete="off" placeholder="Note for current page (optional)…">
                     <button type="submit" class="btn btn-primary btn-sm">+ Save Current Page</button>
                 </form>
                 <ul id="bookmarks-list" class="bookmarks-list">

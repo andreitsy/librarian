@@ -85,6 +85,28 @@ pub async fn download_annotated(
     .await
 }
 
+pub async fn download_backup(
+    State(state): State<Arc<AppState>>,
+    Path((book_id, filename)): Path<(i64, String)>,
+    req: Request<Body>,
+) -> Response {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    let Some(path) = state.annotations.backup_path(book, &filename) else {
+        return (StatusCode::NOT_FOUND, "Backup not found").into_response();
+    };
+    let title = sanitize_filename(&book.title, book.id);
+    serve_pdf(
+        &path,
+        "attachment",
+        &format!("{title} (previous).pdf"),
+        req,
+    )
+    .await
+}
+
 async fn serve_pdf(
     path: &std::path::Path,
     disposition: &str,

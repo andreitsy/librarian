@@ -142,15 +142,51 @@
             {% endif %}
             <div class="btn-row">
                 <a class="btn btn-ghost btn-sm" href="{{ base_path }}/books/{{ id }}/annotated.pdf">Download Annotated PDF ({{ copy.size }})</a>
+                {% if copy.can_write_back %}
+                {% if copy.write_back_needs_backup %}
                 <button type="button"
                         class="btn btn-ghost btn-sm"
-                        hx-delete="{{ base_path }}/api/books/{{ id }}/annotated.pdf"
+                        data-alert-on-error
+                        hx-post="{{ base_path }}/api/books/{{ id }}/annotated.pdf/write-back?v={{ copy.version }}&amp;uuid={{ book_uuid_encoded }}&amp;keep_previous=true"
+                        hx-confirm="The library's PDF has changed since these annotations were started. Write your annotated copy into the library and keep a backup of the library's present PDF?"
+                        hx-swap="none">Write Back &amp; Keep Previous PDF</button>
+                {% else %}
+                <button type="button"
+                        class="btn btn-ghost btn-sm"
+                        data-alert-on-error
+                        hx-post="{{ base_path }}/api/books/{{ id }}/annotated.pdf/write-back?v={{ copy.version }}&amp;uuid={{ book_uuid_encoded }}"
+                        hx-confirm="Write these annotations into the book's PDF in the Calibre library?"
+                        hx-swap="none">Write Back to Library</button>
+                {% endif %}
+                {% endif %}
+                <button type="button"
+                        class="btn btn-ghost btn-sm"
+                        data-alert-on-error
+                        hx-delete="{{ base_path }}/api/books/{{ id }}/annotated.pdf?v={{ copy.version }}&amp;uuid={{ book_uuid_encoded }}"
                         hx-confirm="Discard everything highlighted, written and drawn in this book? This cannot be undone."
                         hx-target="closest .detail-block"
                         hx-swap="delete">Discard Annotations</button>
             </div>
         </div>
         {% when None %}{% endmatch %}
+
+        {% if !backups.is_empty() %}
+        <div class="detail-block">
+            <h2>Previous Library PDFs</h2>
+            <p class="muted">Saved automatically before writing back annotations that did not start with the library's present PDF.</p>
+            <div class="format-list">
+                {% for b in backups %}
+                <div class="format-row">
+                    <div>
+                        <time datetime="{{ b.saved_at }}">{{ b.saved_at }}</time>
+                        <span class="muted">({{ b.size }})</span>
+                    </div>
+                    <a class="btn btn-ghost btn-sm" href="{{ base_path }}/books/{{ id }}/backups/{{ b.filename }}">Download Previous PDF</a>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+        {% endif %}
 
         {% if !bookmarks.is_empty() %}
         <div class="detail-block">
@@ -170,7 +206,7 @@
 
         <div class="detail-block">
             <h2>Notes</h2>
-            {% call ui::notes(base_path, id, notes) %}
+            {% call ui::notes(base_path, id, book_uuid, notes) %}
             <div class="btn-row notes-export">
                 <a class="btn btn-ghost btn-sm" href="{{ base_path }}/books/{{ id }}/notes.md">Download Notes and Bookmarks (Markdown)</a>
             </div>

@@ -146,6 +146,8 @@ struct BookDetailTemplate {
     base_path: String,
     active_nav: &'static str,
     id: i64,
+    book_uuid: String,
+    book_uuid_encoded: String,
     title: String,
     authors: Vec<FacetLink>,
     tags: Vec<FacetLink>,
@@ -168,12 +170,22 @@ struct BookDetailTemplate {
     bookmarks: Vec<Bookmark>,
     notes: Vec<Note>,
     annotated: Option<AnnotatedView>,
+    backups: Vec<BackupView>,
 }
 
 struct AnnotatedView {
+    version: String,
     saved_at: String,
     size: String,
     original_changed: bool,
+    can_write_back: bool,
+    write_back_needs_backup: bool,
+}
+
+struct BackupView {
+    filename: String,
+    saved_at: String,
+    size: String,
 }
 
 #[derive(Clone)]
@@ -204,6 +216,7 @@ pub struct BrowseItem {
 struct ReaderTemplate {
     base_path: String,
     book_id: i64,
+    book_uuid: String,
     title: String,
     authors: String,
     source_format: String,
@@ -214,6 +227,7 @@ struct ReaderTemplate {
     raw_pdf_url: String,
     pdf_version: String,
     pdf_source: String,
+    pdf_size: u64,
     annotated: bool,
     pdfjs_iframe_url: String,
     pdfjs_available: bool,
@@ -263,10 +277,11 @@ pub fn render_template<T: Template>(tpl: T) -> Response {
 
 fn make_card(
     book: &Book,
-    progress_map: &HashMap<i64, ReadingProgress>,
-    favorites: &HashSet<i64>,
+    progress_map: &HashMap<(i64, String), ReadingProgress>,
+    favorites: &HashSet<(i64, String)>,
 ) -> BookCardView {
-    let prog = progress_map.get(&book.id);
+    let key = (book.id, book.uuid.clone());
+    let prog = progress_map.get(&key);
     let preferred = book.preferred_readable_format();
     let readable = preferred.is_some();
     let needs_conversion = preferred.map(|f| f.format != "PDF").unwrap_or(false);
@@ -288,7 +303,7 @@ fn make_card(
         primary_format: book.primary_format_label(),
         readable,
         needs_conversion,
-        is_favorite: favorites.contains(&book.id),
+        is_favorite: favorites.contains(&key),
         current_page: prog.map(|p| p.current_page),
         total_pages: prog.and_then(|p| p.total_pages),
         progress_percent: prog.map(ReadingProgress::percent).unwrap_or(0),
@@ -301,8 +316,8 @@ fn build_grid(
     state: &AppState,
     query: &BooksQuery,
     books: &[Book],
-    progress_map: &HashMap<i64, ReadingProgress>,
-    favorites: &HashSet<i64>,
+    progress_map: &HashMap<(i64, String), ReadingProgress>,
+    favorites: &HashSet<(i64, String)>,
 ) -> BookGridData {
     let author_filter = query.author.trim().to_lowercase();
     let tag_filter = query.tag.trim().to_lowercase();
@@ -337,16 +352,17 @@ fn build_grid(
             {
                 return false;
             }
+            let key = (b.id, b.uuid.clone());
             match status_filter.as_str() {
                 "reading" => progress_map
-                    .get(&b.id)
+                    .get(&key)
                     .map(|p| !p.is_finished)
                     .unwrap_or(false),
                 "finished" => progress_map
-                    .get(&b.id)
+                    .get(&key)
                     .map(|p| p.is_finished)
                     .unwrap_or(false),
-                "favorites" => favorites.contains(&b.id),
+                "favorites" => favorites.contains(&key),
                 _ => true,
             }
         })
@@ -361,8 +377,12 @@ fn build_grid(
                 .then_with(|| a.title_sort.to_lowercase().cmp(&b.title_sort.to_lowercase()))
         }),
         "recent" => matched.sort_by(|a, b| {
-            let ua = progress_map.get(&a.id).map(|p| p.updated_at.as_str());
-            let ub = progress_map.get(&b.id).map(|p| p.updated_at.as_str());
+            let ua = progress_map
+                .get(&(a.id, a.uuid.clone()))
+                .map(|p| p.updated_at.as_str());
+            let ub = progress_map
+                .get(&(b.id, b.uuid.clone()))
+                .map(|p| p.updated_at.as_str());
             match (ua, ub) {
                 (Some(sa), Some(sb)) => sb.cmp(sa),
                 (Some(_), None) => Ordering::Less,
@@ -448,13 +468,20 @@ fn render_library(state: &AppState, query: BooksQuery, headers: HeaderMap) -> Re
     }
 
     let continue_reading: Vec<BookCardView> = if !query.has_filters() && query.page <= 1 {
-        state
-            .state
-            .get_continue_reading(8)
-            .unwrap_or_default()
+        let mut recent: Vec<(&ReadingProgress, &Book)> = progress_map
+            .values()
+            .filter(|p| !p.is_finished)
+            .filter_map(|p| {
+                snap.get_book(p.book_id)
+                    .filter(|b| b.uuid == p.book_uuid)
+                    .map(|b| (p, b))
+            })
+            .collect();
+        recent.sort_by(|a, b| b.0.updated_at.cmp(&a.0.updated_at));
+        recent
             .into_iter()
-            .filter_map(|p| snap.get_book(p.book_id))
-            .map(|b| make_card(b, &progress_map, &favorites))
+            .take(8)
+            .map(|(_, b)| make_card(b, &progress_map, &favorites))
             .collect()
     } else {
         Vec::new()
@@ -510,10 +537,13 @@ pub async fn book_detail(
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
     };
 
-    let progress = state.state.get_progress(book_id).ok().flatten();
+    let progress = state.state.get_progress(book_id, &book.uuid).ok().flatten();
     let progress_percent = progress.as_ref().map(ReadingProgress::percent).unwrap_or(0);
-    let is_favorite = state.state.is_favorite(book_id).unwrap_or(false);
-    let bookmarks = state.state.list_bookmarks(book_id).unwrap_or_default();
+    let is_favorite = state.state.is_favorite(book_id, &book.uuid).unwrap_or(false);
+    let bookmarks = state
+        .state
+        .list_bookmarks(book_id, &book.uuid)
+        .unwrap_or_default();
 
     let preferred = book.preferred_readable_format();
     let readable = preferred.is_some();
@@ -535,16 +565,38 @@ pub async fn book_detail(
         .collect();
 
     let source = state.annotations.source_of(book);
-    let annotated = state.annotations.copy_of(book).map(|copy| AnnotatedView {
-        saved_at: format_rfc3339(copy.modified),
-        size: format_bytes(copy.size),
-        original_changed: source.is_some_and(|source| source != copy.source),
+    let annotated = state.annotations.copy_of(book).map(|copy| {
+        let starts_with_lib = if state.config.annotation_write_back {
+            crate::routes::annotations::copy_starts_with_library_pdf(&state, book)
+        } else {
+            None
+        };
+        AnnotatedView {
+            version: copy.version,
+            saved_at: format_rfc3339(copy.modified),
+            size: format_bytes(copy.size),
+            original_changed: source.is_some_and(|source| source != copy.source),
+            can_write_back: starts_with_lib.is_some(),
+            write_back_needs_backup: starts_with_lib == Some(false),
+        }
     });
+    let backups = state
+        .annotations
+        .list_backups(book)
+        .into_iter()
+        .map(|b| BackupView {
+            filename: b.filename,
+            saved_at: format_rfc3339(b.modified),
+            size: format_bytes(b.size),
+        })
+        .collect();
 
     render_template(BookDetailTemplate {
         base_path: state.config.base_path.clone(),
         active_nav: "library",
         id: book.id,
+        book_uuid: book.uuid.clone(),
+        book_uuid_encoded: url_encode(&book.uuid),
         title: book.title.clone(),
         authors: book
             .authors
@@ -584,8 +636,9 @@ pub async fn book_detail(
         progress,
         progress_percent,
         bookmarks,
-        notes: state.state.list_notes(book_id).unwrap_or_default(),
+        notes: state.state.list_notes(book_id, &book.uuid).unwrap_or_default(),
         annotated,
+        backups,
     })
 }
 
@@ -673,14 +726,17 @@ pub async fn reader(
     let download_url = format!("{base}/books/{}/download/{}", book.id, preferred.format);
 
     if let Some(pdf) = state.readable_pdf(book) {
-        let progress = state.state.get_progress(book_id).ok().flatten();
+        let progress = state.state.get_progress(book_id, &book.uuid).ok().flatten();
         let initial_page = progress.as_ref().map(|p| p.current_page).unwrap_or(1).max(1);
         let initial_zoom = progress
             .as_ref()
             .map_or("page-width", |p| usable_zoom(&p.zoom))
             .to_string();
-        let is_favorite = state.state.is_favorite(book_id).unwrap_or(false);
-        let bookmarks = state.state.list_bookmarks(book_id).unwrap_or_default();
+        let is_favorite = state.state.is_favorite(book_id, &book.uuid).unwrap_or(false);
+        let bookmarks = state
+            .state
+            .list_bookmarks(book_id, &book.uuid)
+            .unwrap_or_default();
 
         // Touch reading progress when opening so it appears in Continue Reading immediately
         if progress.is_none() {
@@ -699,6 +755,7 @@ pub async fn reader(
         let page = render_template(ReaderTemplate {
             base_path: base.clone(),
             book_id: book.id,
+            book_uuid: book.uuid.clone(),
             title: book.title.clone(),
             authors: book.authors_display(),
             source_format: preferred.format.clone(),
@@ -709,12 +766,13 @@ pub async fn reader(
             raw_pdf_url,
             pdf_version: pdf.version,
             pdf_source: pdf.source,
+            pdf_size: pdf.size,
             annotated: pdf.annotated,
             pdfjs_iframe_url,
             pdfjs_available,
             download_url,
             bookmarks,
-            notes: state.state.list_notes(book_id).unwrap_or_default(),
+            notes: state.state.list_notes(book_id, &book.uuid).unwrap_or_default(),
         });
         // The page names the version of the PDF. The Back button must not bring back an old one, which
         // would be without the annotations made since.

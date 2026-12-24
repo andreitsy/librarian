@@ -36,6 +36,8 @@ pub struct ProgressUpdate {
     pub total_pages: Option<i64>,
     pub zoom: Option<String>,
     pub is_finished: Option<bool>,
+    #[serde(default)]
+    pub book_uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +45,8 @@ pub struct BookmarkCreate {
     pub page: i64,
     #[serde(default)]
     pub label: String,
+    #[serde(default)]
+    pub book_uuid: Option<String>,
 }
 
 pub async fn healthz() -> &'static str {
@@ -78,9 +82,17 @@ pub async fn get_progress(
     State(state): State<Arc<AppState>>,
     Path(book_id): Path<i64>,
 ) -> Response {
-    match state.state.get_progress(book_id) {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    match state.state.get_progress(book_id, &book.uuid) {
         Ok(Some(progress)) => Json(progress).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "no progress"}))).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "no progress"})),
+        )
+            .into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
@@ -91,14 +103,16 @@ pub async fn put_progress(
     Json(payload): Json<ProgressUpdate>,
 ) -> Response {
     let snap = state.catalog.snapshot();
-    let book_uuid = snap
-        .get_book(book_id)
-        .map(|b| b.uuid.clone())
-        .unwrap_or_default();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    if payload.book_uuid.as_deref().is_some_and(|u| u != book.uuid) {
+        return (StatusCode::CONFLICT, "Book UUID mismatch").into_response();
+    }
 
     match state.state.upsert_progress(
         book_id,
-        &book_uuid,
+        &book.uuid,
         payload.current_page,
         payload.total_pages,
         payload.zoom.as_deref(),
@@ -124,7 +138,11 @@ pub async fn toggle_finished(
     State(state): State<Arc<AppState>>,
     Path(book_id): Path<i64>,
 ) -> Response {
-    match state.state.toggle_finished(book_id) {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    match state.state.toggle_finished(book_id, &book.uuid) {
         Ok(is_finished) => render_template(FinishedControl {
             base_path: &state.config.base_path,
             id: book_id,
@@ -138,7 +156,11 @@ pub async fn list_bookmarks(
     State(state): State<Arc<AppState>>,
     Path(book_id): Path<i64>,
 ) -> Response {
-    match state.state.list_bookmarks(book_id) {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    match state.state.list_bookmarks(book_id, &book.uuid) {
         Ok(items) => Json(items).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
@@ -149,7 +171,17 @@ pub async fn add_bookmark(
     Path(book_id): Path<i64>,
     Json(payload): Json<BookmarkCreate>,
 ) -> Response {
-    match state.state.add_bookmark(book_id, payload.page, &payload.label) {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    if payload.book_uuid.as_deref().is_some_and(|u| u != book.uuid) {
+        return (StatusCode::CONFLICT, "Book UUID mismatch").into_response();
+    }
+    match state
+        .state
+        .add_bookmark(book_id, &book.uuid, payload.page, &payload.label)
+    {
         Ok(bm) => (StatusCode::CREATED, Json(bm)).into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
@@ -190,7 +222,11 @@ pub async fn toggle_favorite(
     Query(query): Query<FavoriteQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let is_favorite = match state.state.toggle_favorite(book_id) {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    let is_favorite = match state.state.toggle_favorite(book_id, &book.uuid) {
         Ok(v) => v,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     };
@@ -209,6 +245,9 @@ pub async fn toggle_favorite(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
+    use rusqlite::Connection;
+
     use crate::test_support::TestApp;
 
     #[tokio::test]
@@ -248,5 +287,51 @@ mod tests {
             let off = app.htmx("POST", url).await.text();
             assert!(off.contains(&format!("class=\"{class}\"")), "{page}");
         }
+    }
+
+    #[tokio::test]
+    async fn progress_bookmarks_and_favorites_follow_book_uuid() {
+        let app = TestApp::new(&[]);
+        app.send_json(
+            "PUT",
+            "/api/books/1/progress",
+            r#"{"current_page": 5, "total_pages": 10}"#,
+        )
+        .await;
+        app.send_json(
+            "POST",
+            "/api/books/1/bookmarks",
+            r#"{"page": 5, "label": "Important"}"#,
+        )
+        .await;
+        app.htmx("POST", "/api/books/1/favorite").await;
+
+        assert!(app.get("/").await.text().contains("Continue Reading"));
+        assert!(app.get("/books/1").await.text().contains("Important"));
+        assert!(app.get("/books/1").await.text().contains("Page 5"));
+
+        // Book #1 in metadata.db becomes a different book.
+        Connection::open(app.dir.join("library/metadata.db"))
+            .unwrap()
+            .execute("UPDATE books SET uuid = 'other-book' WHERE id = 1", [])
+            .unwrap();
+        app.state.catalog.reload();
+
+        assert!(!app.get("/").await.text().contains("Continue Reading"));
+        assert_eq!(app.get("/api/books/1/progress").await.status, StatusCode::NOT_FOUND);
+        assert_eq!(app.get("/api/books/1/bookmarks").await.json().as_array().unwrap().len(), 0);
+        let detail = app.get("/books/1").await.text();
+        assert!(!detail.contains("Important"));
+        assert!(!detail.contains("is-fav"));
+
+        // Stale tab with old UUID is refused.
+        let stale_prog = app
+            .send_json(
+                "PUT",
+                "/api/books/1/progress",
+                r#"{"current_page": 6, "book_uuid": "uuid-1"}"#,
+            )
+            .await;
+        assert_eq!(stale_prog.status, StatusCode::CONFLICT);
     }
 }

@@ -272,6 +272,14 @@ impl CatalogStore {
         }
         let loaded = stamp.and_then(|stamp| {
             let mut snap = load_snapshot(&self.metadata_db)?;
+            let book_uuids: Vec<(i64, String)> = snap
+                .books
+                .iter()
+                .map(|b| (b.id, b.uuid.clone()))
+                .collect();
+            if let Err(err) = self.state.backfill_book_uuids(&book_uuids) {
+                warn!(error = %format!("{err:#}"), "failed to backfill book UUIDs in state.db");
+            }
             snap.set_overrides(&self.state.list_overrides()?);
             Ok((stamp, snap))
         });
