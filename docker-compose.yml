@@ -29,6 +29,8 @@ services:
       MAX_PDF_CACHE_MIB: "${MAX_PDF_CACHE_MIB:-10240}"
       DDJVU_BIN: "${DDJVU_BIN:-ddjvu}"
       DDJVU_QUALITY: "${DDJVU_QUALITY:-85}"
+      DJVUSED_BIN: "${DJVUSED_BIN:-djvused}"
+      GS_BIN: "${GS_BIN:-gs}"
       MUTOOL_BIN: "${MUTOOL_BIN:-mutool}"
       PS2PDF_BIN: "${PS2PDF_BIN:-ps2pdf}"
       RUST_LOG: "${RUST_LOG:-librarian=info,tower_http=info}"

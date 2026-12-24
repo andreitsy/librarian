@@ -3,6 +3,7 @@ mod calibre;
 mod config;
 mod converter;
 mod covers;
+mod djvu_outline;
 mod markdown;
 mod metadata;
 mod routes;
@@ -72,6 +73,8 @@ async fn main() -> anyhow::Result<()> {
         pdfjs_dir = %config.pdfjs_dir.display(),
         ddjvu = %config.ddjvu_bin.display(),
         ddjvu_quality = config.ddjvu_quality,
+        djvused = %config.djvused_bin.display(),
+        gs = %config.gs_bin.display(),
         mutool = %config.mutool_bin.display(),
         ps2pdf = %config.ps2pdf_bin.display(),
         "starting librarian server"

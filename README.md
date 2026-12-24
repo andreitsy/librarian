@@ -68,6 +68,7 @@ Settings resolve in the following order (highest to lowest):
 | `CONVERSION_TIMEOUT_SECS` | `900` | Per-book conversion timeout in seconds |
 | `MAX_PDF_CACHE_MIB` | `10240` | Max converted PDF cache size in MiB (`0` = unlimited) |
 | `DDJVU_BIN` / `DDJVU_QUALITY` | `ddjvu` / `85` | `ddjvu` executable path and JPEG quality (`1`–`100`) |
+| `DJVUSED_BIN` / `GS_BIN` | `djvused` / `gs` | `djvused` and Ghostscript executables used to preserve DjVu outlines in converted PDFs |
 | `MUTOOL_BIN` / `PS2PDF_BIN` | `mutool` / `ps2pdf` | `mutool` and `ps2pdf` executable paths |
 | `RUST_LOG` | `librarian=info,tower_http=info` | Log levels. `librarian=debug,tower_http=debug` also logs every request |
 

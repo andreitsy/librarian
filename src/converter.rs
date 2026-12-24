@@ -2,16 +2,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::calibre::{file_mtime_and_size, Book, BookFormat};
 use crate::config::Config;
+use crate::djvu_outline::{
+    count_nodes, parse_djvu_ls, parse_djvu_outline, render_pdfmark, resolve_bookmarks, RawBookmark,
+};
 use crate::state::StateStore;
 use crate::temp_files::{remove_leftovers, TempPath};
 
@@ -215,6 +218,7 @@ impl PdfConverter {
             child.wait().await
         };
         let limit = self.config.conversion_timeout_secs;
+        let deadline = Instant::now() + Duration::from_secs(limit);
         let status = match tokio::time::timeout(Duration::from_secs(limit), finished).await {
             Ok(status) => status?,
             Err(_) => {
@@ -236,6 +240,19 @@ impl PdfConverter {
                     &snippet
                 }
             );
+        }
+
+        if fmt.format == "DJVU" {
+            if let Err(err) = self
+                .preserve_djvu_outline(book_id, source_path, &work_dir, &tmp_path, deadline)
+                .await
+            {
+                warn!(
+                    book_id,
+                    error = %err,
+                    "failed to preserve DjVu outline; keeping converted PDF without outline"
+                );
+            }
         }
 
         let pdf_meta = tokio::fs::metadata(&tmp_path)
@@ -265,6 +282,154 @@ impl PdfConverter {
 
         Ok(final_path)
     }
+
+    /// Best-effort transfer of a DjVu document's native `NAVM` outline into the converted PDF
+    /// using `djvused -u -e print-outline` and Ghostscript `pdfmark` injection.
+    async fn preserve_djvu_outline(
+        &self,
+        book_id: i64,
+        source_path: &Path,
+        work_dir: &Path,
+        pdf_path: &Path,
+        deadline: Instant,
+    ) -> Result<()> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_secs(2) {
+            bail!("insufficient timeout budget remaining for outline injection");
+        }
+
+        let outline_raw = run_capture_stdout(
+            Command::new(&self.config.djvused_bin)
+                .arg("-u")
+                .arg(source_path)
+                .arg("-e")
+                .arg("print-outline"),
+            remaining,
+            "djvused print-outline",
+        )
+        .await?;
+
+        let raw_bookmarks = parse_djvu_outline(&outline_raw)?;
+        if raw_bookmarks.is_empty() {
+            return Ok(());
+        }
+
+        let page_map = if raw_bookmarks.iter().any(RawBookmark::needs_page_map) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem < Duration::from_secs(2) {
+                bail!("insufficient timeout budget remaining for djvused ls");
+            }
+            let ls_raw = run_capture_stdout(
+                Command::new(&self.config.djvused_bin)
+                    .arg("-u")
+                    .arg(source_path)
+                    .arg("-e")
+                    .arg("ls"),
+                rem,
+                "djvused ls",
+            )
+            .await?;
+            parse_djvu_ls(&ls_raw)
+        } else {
+            HashMap::new()
+        };
+
+        let resolved = resolve_bookmarks(&raw_bookmarks, &page_map);
+        if resolved.is_empty() {
+            return Ok(());
+        }
+
+        let entries = count_nodes(&resolved);
+        let pdfmark_path = work_dir.join("outline.ps");
+        let outlined_path = work_dir.join("outlined.pdf");
+        tokio::fs::write(&pdfmark_path, render_pdfmark(&resolved)).await?;
+
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem < Duration::from_secs(2) {
+            bail!("insufficient timeout budget remaining for Ghostscript pdfmark pass");
+        }
+
+        let mut gs = Command::new(&self.config.gs_bin);
+        gs.arg("-q")
+            .arg("-dBATCH")
+            .arg("-dNOPAUSE")
+            .arg("-dSAFER")
+            .arg("-sDEVICE=pdfwrite")
+            .arg("-dAutoRotatePages=/None")
+            .arg("-dDownsampleColorImages=false")
+            .arg("-dDownsampleGrayImages=false")
+            .arg("-dDownsampleMonoImages=false")
+            .arg("-dPassThroughJPEGImages=true")
+            .arg(format!("-sOutputFile={}", outlined_path.display()))
+            .arg(pdf_path)
+            .arg(&pdfmark_path);
+
+        run_capture_stdout(&mut gs, rem, "gs pdfmark").await?;
+
+        let meta = tokio::fs::metadata(&outlined_path)
+            .await
+            .context("Ghostscript did not produce outlined PDF")?;
+        if meta.len() == 0 {
+            bail!("Ghostscript produced an empty outlined PDF");
+        }
+
+        tokio::fs::rename(&outlined_path, pdf_path).await?;
+        debug!(book_id, entries, "preserved DjVu outline in converted PDF");
+        Ok(())
+    }
+}
+
+async fn run_capture_stdout(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<String> {
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {label}"))?;
+    let mut out_pipe = child.stdout.take().expect("stdout is piped");
+    let mut err_pipe = child.stderr.take().expect("stderr is piped");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+
+    let finished = async {
+        let (r1, r2) = tokio::join!(
+            out_pipe.read_to_end(&mut stdout),
+            err_pipe.read_to_end(&mut stderr)
+        );
+        r1?;
+        r2?;
+        child.wait().await
+    };
+
+    let status = match tokio::time::timeout(timeout, finished).await {
+        Ok(status) => status?,
+        Err(_) => {
+            let _ = child.kill().await;
+            bail!("{label} timed out");
+        }
+    };
+
+    if !status.success() {
+        let err_str = String::from_utf8_lossy(&stderr);
+        let snippet: String = err_str.trim().chars().take(300).collect();
+        bail!(
+            "{label} exited with status {}: {}",
+            status,
+            if snippet.is_empty() {
+                "no stderr output"
+            } else {
+                &snippet
+            }
+        );
+    }
+
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -325,5 +490,123 @@ mod tests {
         }
         PdfConverter::new(app.state.config.clone(), app.state.state.clone());
         assert_eq!(names_in(cache), ["9.pdf"]);
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn djvu_conversion_preserves_outline_via_djvused_and_gs() {
+        let app = TestApp::new(&[]);
+        // Add a DjVu book (#3) to the throwaway Calibre DB.
+        let djvu_dir = app.dir.join("library/Author/DjVu Book (3)");
+        std::fs::create_dir_all(&djvu_dir).unwrap();
+        std::fs::write(djvu_dir.join("book.djvu"), b"FAKE-DJVU").unwrap();
+        rusqlite::Connection::open(app.dir.join("library/metadata.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO books VALUES (3, 'DjVu Book', 'DjVu Book', '', '2020-01-01', 1.0, 'Author', 'Author/DjVu Book (3)', 'uuid-3', 0);
+                 INSERT INTO data (book, format, uncompressed_size, name) VALUES (3, 'DJVU', 9, 'book');",
+            )
+            .unwrap();
+
+        let fake_ddjvu = write_exec_script(
+            &app.dir,
+            "fake-ddjvu.sh",
+            "#!/bin/sh\nfor last; do out=\"$last\"; done\nprintf '%s' '%PDF-1.4\n%raw-djvu\n%%EOF\n' > \"$out\"\n",
+        );
+        let fake_djvused = write_exec_script(
+            &app.dir,
+            "fake-djvused.sh",
+            "#!/bin/sh\nprintf '(bookmarks (\"Глава 1\" \"#2\" (\"1.1\" \"#3\")))\\n'\n",
+        );
+        let fake_gs = write_exec_script(
+            &app.dir,
+            "fake-gs.sh",
+            "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    -sOutputFile=*) out=\"${arg#-sOutputFile=}\" ;;\n  esac\ndone\n# Last two args are <raw.pdf> <outline.ps>\nshift $(($# - 2))\ncat \"$1\" \"$2\" > \"$out\"\n",
+        );
+
+        let mut config = app.state.config.clone();
+        config.ddjvu_bin = fake_ddjvu;
+        config.djvused_bin = fake_djvused;
+        config.gs_bin = fake_gs;
+        let catalog = crate::calibre::CatalogStore::new(
+            config.metadata_db.clone(),
+            app.state.state.clone(),
+            1,
+        );
+        let book = catalog.snapshot().get_book(3).unwrap().clone();
+        let converter = PdfConverter::new(config.clone(), app.state.state.clone());
+
+        converter.ensure_started(&book);
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Some(ConversionState::Ready) = converter.status(&book) {
+                let pdf = converter.ready_pdf_path(&book).unwrap();
+                let content = std::fs::read_to_string(pdf).unwrap();
+                assert!(content.contains("%raw-djvu"));
+                assert!(content.contains("/Title <FEFF0413043B04300432043000200031> /Page 2"));
+                assert!(content.contains("/Count 1 /OUT pdfmark"));
+                assert!(content.contains("/Page 3 /View [/FitH null] /OUT pdfmark"));
+                // Verify no temp folders leaked into pdf_cache_dir
+                assert_eq!(names_in(&config.pdf_cache_dir), ["3.pdf"]);
+                return;
+            }
+        }
+        panic!("DjVu conversion did not complete");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn djvu_conversion_succeeds_when_outline_tools_are_missing() {
+        let app = TestApp::new(&[]);
+        let djvu_dir = app.dir.join("library/Author/DjVu Book (4)");
+        std::fs::create_dir_all(&djvu_dir).unwrap();
+        std::fs::write(djvu_dir.join("book.djvu"), b"FAKE-DJVU").unwrap();
+        rusqlite::Connection::open(app.dir.join("library/metadata.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO books VALUES (4, 'DjVu No Outline', 'DjVu No Outline', '', '2020-01-01', 1.0, 'Author', 'Author/DjVu Book (4)', 'uuid-4', 0);
+                 INSERT INTO data (book, format, uncompressed_size, name) VALUES (4, 'DJVU', 9, 'book');",
+            )
+            .unwrap();
+
+        let fake_ddjvu = write_exec_script(
+            &app.dir,
+            "fake-ddjvu-2.sh",
+            "#!/bin/sh\nfor last; do out=\"$last\"; done\nprintf '%s' '%PDF-1.4\n%raw-no-outline\n%%EOF\n' > \"$out\"\n",
+        );
+
+        let mut config = app.state.config.clone();
+        config.ddjvu_bin = fake_ddjvu;
+        config.djvused_bin = PathBuf::from("/nonexistent/djvused");
+        config.gs_bin = PathBuf::from("/nonexistent/gs");
+        let catalog = crate::calibre::CatalogStore::new(
+            config.metadata_db.clone(),
+            app.state.state.clone(),
+            1,
+        );
+        let book = catalog.snapshot().get_book(4).unwrap().clone();
+        let converter = PdfConverter::new(config.clone(), app.state.state.clone());
+
+        converter.ensure_started(&book);
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Some(ConversionState::Ready) = converter.status(&book) {
+                let pdf = converter.ready_pdf_path(&book).unwrap();
+                let content = std::fs::read_to_string(pdf).unwrap();
+                assert!(content.contains("%raw-no-outline"));
+                assert_eq!(names_in(&config.pdf_cache_dir), ["4.pdf"]);
+                return;
+            }
+        }
+        panic!("DjVu conversion should succeed even when outline tools fail");
     }
 }

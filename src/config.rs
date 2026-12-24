@@ -51,6 +51,10 @@ pub struct Config {
     pub ddjvu_bin: PathBuf,
     /// JPEG quality passed to `ddjvu -quality=<N>`.
     pub ddjvu_quality: u8,
+    /// Path/name of `djvused` binary (for extracting DjVu outlines).
+    pub djvused_bin: PathBuf,
+    /// Path/name of `gs` (Ghostscript) binary (for injecting DjVu outlines into converted PDFs).
+    pub gs_bin: PathBuf,
     /// Path/name of `mutool` binary (for EPUB/FB2 -> PDF).
     pub mutool_bin: PathBuf,
     /// Path/name of `ps2pdf` binary (for PS -> PDF).
@@ -100,6 +104,8 @@ impl Config {
             "  --page-size <N>                  Books per catalog page [env: PAGE_SIZE, default: 48]",
             "  --ddjvu-bin <PATH>               ddjvu executable [env: DDJVU_BIN, default: ddjvu]",
             "  --ddjvu-quality <1-100>          ddjvu JPEG quality [env: DDJVU_QUALITY, default: 85]",
+            "  --djvused-bin <PATH>             djvused executable [env: DJVUSED_BIN, default: djvused]",
+            "  --gs-bin <PATH>                  Ghostscript executable [env: GS_BIN, default: gs]",
             "  --mutool-bin <PATH>              mutool executable [env: MUTOOL_BIN, default: mutool]",
             "  --ps2pdf-bin <PATH>              ps2pdf executable [env: PS2PDF_BIN, default: ps2pdf]",
             "  -h, --help                       Print this help text",
@@ -143,6 +149,8 @@ impl Config {
                     | "--page-size"
                     | "--ddjvu-bin"
                     | "--ddjvu-quality"
+                    | "--djvused-bin"
+                    | "--gs-bin"
                     | "--mutool-bin"
                     | "--ps2pdf-bin"
             );
@@ -266,6 +274,12 @@ impl Config {
         let ddjvu_bin = PathBuf::from(
             pick("--ddjvu-bin", &["DDJVU_BIN"]).unwrap_or_else(|| "ddjvu".to_string()),
         );
+        let djvused_bin = PathBuf::from(
+            pick("--djvused-bin", &["DJVUSED_BIN"]).unwrap_or_else(|| "djvused".to_string()),
+        );
+        let gs_bin = PathBuf::from(
+            pick("--gs-bin", &["GS_BIN"]).unwrap_or_else(|| "gs".to_string()),
+        );
         let mutool_bin = PathBuf::from(
             pick("--mutool-bin", &["MUTOOL_BIN"]).unwrap_or_else(|| "mutool".to_string()),
         );
@@ -291,6 +305,8 @@ impl Config {
             conversion_timeout_secs,
             ddjvu_bin,
             ddjvu_quality,
+            djvused_bin,
+            gs_bin,
             mutool_bin,
             ps2pdf_bin,
         }))
