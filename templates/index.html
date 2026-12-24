@@ -1,0 +1,153 @@
+{% extends "base.html" %}
+
+{% block title %}Librarian — Calibre Library{% endblock %}
+
+{% block content %}
+{% if !calibre_readable %}
+<section class="alert-banner">
+    <strong>Calibre library unavailable:</strong> could not read <code>metadata.db</code>. Check that <code>CALIBRE_DIR</code> is mounted and readable.
+</section>
+{% endif %}
+
+{% if !continue_reading.is_empty() %}
+<section class="shelf-section">
+    <div class="section-header">
+        <h2>Continue Reading</h2>
+        <a class="muted-link" href="{{ base_path }}/books?status=reading&sort=recent">View all in progress →</a>
+    </div>
+    <div class="continue-row">
+        {% for book in continue_reading %}
+        <article class="continue-card">
+            <a class="continue-cover-link" href="{{ base_path }}/read/{{ book.id }}">
+                <img src="{{ base_path }}/books/{{ book.id }}/cover" alt="{{ book.title }}" loading="lazy">
+                <span class="fmt-pill">{{ book.primary_format }}</span>
+            </a>
+            <div class="continue-info">
+                <a class="continue-title" href="{{ base_path }}/read/{{ book.id }}" title="{{ book.title }}">{{ book.title }}</a>
+                <div class="continue-author">{{ book.authors }}</div>
+                <div class="continue-meta">
+                    {% match book.current_page %}
+                        {% when Some with (p) %}
+                            {% match book.total_pages %}
+                                {% when Some with (tot) %}Page {{ p }} / {{ tot }} ({{ book.progress_percent }}%)
+                                {% when None %}Page {{ p }}
+                            {% endmatch %}
+                        {% when None %}In progress
+                    {% endmatch %}
+                </div>
+                {% if book.progress_percent > 0 %}
+                <div class="progress-track">
+                    <div class="progress-fill" style="width: {{ book.progress_percent }}%"></div>
+                </div>
+                {% endif %}
+                <div class="continue-actions">
+                    <a class="btn btn-primary btn-sm" href="{{ base_path }}/read/{{ book.id }}">Resume</a>
+                    <a class="btn btn-ghost btn-sm" href="{{ base_path }}/books/{{ book.id }}">Details</a>
+                </div>
+            </div>
+        </article>
+        {% endfor %}
+    </div>
+</section>
+{% endif %}
+
+<section class="controls-section">
+    <form id="filter-form"
+          class="filter-form"
+          method="get"
+          action="{{ base_path }}/books"
+          hx-get="{{ base_path }}/books"
+          hx-target="#book-grid-region"
+          hx-push-url="true"
+          hx-trigger="submit, change from:select">
+        <input type="hidden" name="author" value="{{ author }}">
+        <input type="hidden" name="tag" value="{{ tag }}">
+        <input type="hidden" name="series" value="{{ series }}">
+        <input type="hidden" name="format" id="format-input" value="{{ format }}">
+
+        <div class="search-box">
+            <input id="search-input"
+                   type="search"
+                   name="q"
+                   value="{{ q }}"
+                   placeholder="Search {{ total_library_books }} books by title, author, tag, series, ISBN…  (press /)"
+                   autocomplete="off"
+                   hx-get="{{ base_path }}/books"
+                   hx-target="#book-grid-region"
+                   hx-include="#filter-form"
+                   hx-push-url="true"
+                   hx-trigger="input changed delay:180ms, search">
+        </div>
+
+        <div class="select-group">
+            <select name="status" aria-label="Reading status">
+                <option value="all" {% if status == "all" %}selected{% endif %}>All books</option>
+                <option value="reading" {% if status == "reading" %}selected{% endif %}>Reading</option>
+                <option value="favorites" {% if status == "favorites" %}selected{% endif %}>Favorites ★</option>
+                <option value="finished" {% if status == "finished" %}selected{% endif %}>Finished</option>
+            </select>
+
+            <select name="sort" aria-label="Sort order">
+                <option value="added" {% if sort == "added" %}selected{% endif %}>Newest added</option>
+                <option value="recent" {% if sort == "recent" %}selected{% endif %}>Recently read</option>
+                <option value="title" {% if sort == "title" %}selected{% endif %}>Title A–Z</option>
+                <option value="author" {% if sort == "author" %}selected{% endif %}>Author A–Z</option>
+            </select>
+        </div>
+    </form>
+
+    <div class="pills-row">
+        <button type="button"
+                class="pill{% if format.is_empty() %} active{% endif %}"
+                onclick="selectFormat(this, '')">
+            All <span class="pill-count">{{ total_library_books }}</span>
+        </button>
+        {% for pill in format_pills %}
+        <button type="button"
+                class="pill{% if pill.active %} active{% endif %}"
+                onclick="selectFormat(this, '{{ pill.name }}')">
+            {{ pill.name }} <span class="pill-count">{{ pill.count }}</span>
+        </button>
+        {% endfor %}
+    </div>
+
+    {% if has_filters %}
+    <div class="active-filters">
+        {% if !author.is_empty() %}
+            <span class="chip">Author: <strong>{{ author }}</strong></span>
+        {% endif %}
+        {% if !tag.is_empty() %}
+            <span class="chip">Tag: <strong>{{ tag }}</strong></span>
+        {% endif %}
+        {% if !series.is_empty() %}
+            <span class="chip">Series: <strong>{{ series }}</strong></span>
+        {% endif %}
+        {% if !format.is_empty() %}
+            <span class="chip">Format: <strong>{{ format }}</strong></span>
+        {% endif %}
+        <a class="clear-link" href="{{ base_path }}/">Clear all filters</a>
+    </div>
+    {% endif %}
+</section>
+
+<section id="book-grid-region">
+    {% include "partials/book_grid.html" %}
+</section>
+
+<script>
+    function selectFormat(btn, fmt) {
+        var input = document.getElementById("format-input");
+        if (!input) return;
+        input.value = fmt;
+        document.querySelectorAll(".pills-row .pill").forEach(function (el) {
+            el.classList.remove("active");
+        });
+        btn.classList.add("active");
+        if (window.htmx) {
+            window.htmx.trigger("#filter-form", "submit");
+        } else {
+            document.getElementById("filter-form").submit();
+        }
+    }
+</script>
+{% endblock %}

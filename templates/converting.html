@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+
+{% block title %}Preparing {{ title }} — Librarian{% endblock %}
+
+{% block content %}
+<div class="breadcrumb">
+    <a href="{{ base_path }}/books/{{ book_id }}">← Back to Book Details</a>
+</div>
+
+<section class="convert-card">
+    <div class="convert-cover">
+        <img src="{{ base_path }}/books/{{ book_id }}/cover" alt="{{ title }}">
+    </div>
+    <div class="convert-body">
+        <span class="fmt-tag">{{ source_format }} → PDF</span>
+        <h1>{{ title }}</h1>
+        <p class="muted">{{ authors }}</p>
+
+        {% if unsupported %}
+        <div class="alert-banner">
+            <strong>{{ state_label }}</strong>
+        </div>
+        <div class="convert-actions">
+            <a class="btn btn-primary" href="{{ download_url }}">Download Original ({{ source_format }})</a>
+            <a class="btn btn-ghost" href="{{ base_path }}/">Back to Library</a>
+        </div>
+        {% else %}
+        <div id="conversion-status">
+            {% include "partials/conversion_status.html" %}
+        </div>
+        {% endif %}
+    </div>
+</section>
+{% endblock %}

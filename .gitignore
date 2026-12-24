@@ -1,0 +1,6 @@
+/target
+/data
+/.env
+/static/pdfjs
+/CLAUDE.local.md
+*.swp

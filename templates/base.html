@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}Librarian{% endblock %}</title>
+    <script>
+        (function () {
+            var saved = localStorage.getItem("librarian-theme");
+            if (saved === "light" || saved === "dark") {
+                document.documentElement.setAttribute("data-theme", saved);
+            }
+        })();
+    </script>
+    <link rel="stylesheet" href="{{ base_path }}/static/css/app.css">
+    <script src="{{ base_path }}/static/js/htmx.min.js" defer></script>
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <a class="brand" href="{{ base_path }}/">
+                <span class="brand-mark">L</span>
+                <span>Librarian</span>
+            </a>
+            <nav class="nav-links" aria-label="Main navigation">
+                <a href="{{ base_path }}/" class="{% if active_nav == "library" %}active{% endif %}">Library</a>
+                <a href="{{ base_path }}/authors" class="{% if active_nav == "authors" %}active{% endif %}">Authors</a>
+                <a href="{{ base_path }}/tags" class="{% if active_nav == "tags" %}active{% endif %}">Tags</a>
+                <a href="{{ base_path }}/series" class="{% if active_nav == "series" %}active{% endif %}">Series</a>
+            </nav>
+            <div class="topbar-actions">
+                <button type="button" id="theme-toggle" class="icon-btn" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">◐</button>
+            </div>
+        </div>
+    </header>
+
+    <main class="container">
+        {% block content %}{% endblock %}
+    </main>
+
+    <script>
+        (function () {
+            var btn = document.getElementById("theme-toggle");
+            if (btn) {
+                btn.addEventListener("click", function () {
+                    var cur = document.documentElement.getAttribute("data-theme") || "dark";
+                    var next = cur === "dark" ? "light" : "dark";
+                    document.documentElement.setAttribute("data-theme", next);
+                    localStorage.setItem("librarian-theme", next);
+                });
+            }
+            document.addEventListener("keydown", function (e) {
+                if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    var tag = (e.target && e.target.tagName) || "";
+                    if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+                        var input = document.getElementById("search-input");
+                        if (input) {
+                            e.preventDefault();
+                            input.focus();
+                            input.select();
+                        }
+                    }
+                }
+            });
+        })();
+    </script>
+</body>
+</html>

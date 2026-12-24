@@ -1,0 +1,44 @@
+services:
+  librarian:
+    build:
+      context: .
+      args:
+        PDFJS_VERSION: "${PDFJS_VERSION:-4.10.38}"
+    image: "${LIBRARIAN_IMAGE:-librarian:local}"
+    container_name: "${LIBRARIAN_CONTAINER_NAME:-librarian}"
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "${LIBRARIAN_BIND_IP:-127.0.0.1}:${LIBRARIAN_PORT:-8085}:${LIBRARIAN_CONTAINER_PORT:-8080}"
+    environment:
+      BIND_HOST: "${CONTAINER_BIND_HOST:-0.0.0.0}"
+      PORT: "${LIBRARIAN_CONTAINER_PORT:-8080}"
+      BASE_PATH: "${BASE_PATH:-}"
+      CALIBRE_DIR: "${CONTAINER_CALIBRE_DIR:-/calibre}"
+      CALIBRE_METADATA_DB: "${CONTAINER_METADATA_DB:-}"
+      DATA_DIR: "${CONTAINER_DATA_DIR:-/data}"
+      STATE_DB_PATH: "${CONTAINER_STATE_DB_PATH:-}"
+      PDF_CACHE_DIR: "${CONTAINER_PDF_CACHE_DIR:-/data/pdf-cache}"
+      COVER_CACHE_DIR: "${CONTAINER_COVER_CACHE_DIR:-/data/cover-cache}"
+      STATIC_DIR: "${CONTAINER_STATIC_DIR:-/app/static}"
+      PDFJS_DIR: "${CONTAINER_PDFJS_DIR:-}"
+      PAGE_SIZE: "${PAGE_SIZE:-48}"
+      CATALOG_REFRESH_SECS: "${CATALOG_REFRESH_SECS:-5}"
+      MAX_CONCURRENT_CONVERSIONS: "${MAX_CONCURRENT_CONVERSIONS:-2}"
+      CONVERSION_TIMEOUT_SECS: "${CONVERSION_TIMEOUT_SECS:-300}"
+      MAX_PDF_CACHE_MIB: "${MAX_PDF_CACHE_MIB:-10240}"
+      DDJVU_BIN: "${DDJVU_BIN:-ddjvu}"
+      DDJVU_QUALITY: "${DDJVU_QUALITY:-85}"
+      MUTOOL_BIN: "${MUTOOL_BIN:-mutool}"
+      PS2PDF_BIN: "${PS2PDF_BIN:-ps2pdf}"
+      RUST_LOG: "${RUST_LOG:-librarian=info,tower_http=info}"
+    volumes:
+      - "${CALIBRE_DIR:-./calibre}:${CONTAINER_CALIBRE_DIR:-/calibre}:ro"
+      - "${DATA_DIR:-./data}:${CONTAINER_DATA_DIR:-/data}"
+      - "${PDF_CACHE_DIR:-${DATA_DIR:-./data}/pdf-cache}:${CONTAINER_PDF_CACHE_DIR:-/data/pdf-cache}"
+      - "${COVER_CACHE_DIR:-${DATA_DIR:-./data}/cover-cache}:${CONTAINER_COVER_CACHE_DIR:-/data/cover-cache}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${LIBRARIAN_CONTAINER_PORT:-8080}/healthz >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3

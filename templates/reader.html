@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ title }} — Librarian Reader</title>
+    <script>
+        (function () {
+            var saved = localStorage.getItem("librarian-theme");
+            if (saved === "light" || saved === "dark") {
+                document.documentElement.setAttribute("data-theme", saved);
+            }
+        })();
+    </script>
+    <link rel="stylesheet" href="{{ base_path }}/static/css/app.css">
+    <script src="{{ base_path }}/static/js/htmx.min.js" defer></script>
+</head>
+<body class="reader-body">
+    <header class="reader-bar"
+            id="reader-shell"
+            data-base-path="{{ base_path }}"
+            data-book-id="{{ book_id }}"
+            data-initial-page="{{ initial_page }}"
+            data-initial-zoom="{{ initial_zoom }}"
+            data-raw-pdf-url="{{ raw_pdf_url }}">
+        <div class="reader-left">
+            <a class="btn btn-ghost btn-xs" href="{{ base_path }}/">← Library</a>
+            <a class="btn btn-ghost btn-xs" href="{{ base_path }}/books/{{ book_id }}">Info</a>
+            <div class="reader-title-group">
+                <span class="reader-title" title="{{ title }}">{{ title }}</span>
+                <span class="reader-author">{{ authors }}</span>
+            </div>
+            <span class="fmt-tag">{% if converted %}{{ source_format }} → PDF{% else %}PDF{% endif %}</span>
+        </div>
+
+        <div class="reader-right">
+            <span id="reader-page-status" class="reader-status" title="Reading progress auto-saved">p. {{ initial_page }}</span>
+
+            <div class="reader-filter-group" role="group" aria-label="PDF visual filter">
+                <button type="button" class="btn btn-ghost btn-xs filter-mode-btn" data-mode="normal">Normal</button>
+                <button type="button" class="btn btn-ghost btn-xs filter-mode-btn" data-mode="sepia">Sepia</button>
+                <button type="button" class="btn btn-ghost btn-xs filter-mode-btn" data-mode="night">Night</button>
+            </div>
+
+            <button type="button" id="bookmarks-toggle-btn" class="btn btn-ghost btn-xs" title="Bookmarks">Bookmarks ({{ bookmarks.len() }})</button>
+
+            <button class="fav-btn reader-fav{% if is_favorite %} is-fav{% endif %}"
+                    hx-post="{{ base_path }}/api/books/{{ book_id }}/favorite"
+                    hx-swap="outerHTML"
+                    title="Toggle favorite">{% if is_favorite %}★{% else %}☆{% endif %}</button>
+
+            <a id="raw-pdf-link"
+               class="btn btn-primary btn-xs"
+               href="{{ raw_pdf_url }}#page={{ initial_page }}"
+               target="_blank"
+               rel="noopener"
+               title="Open directly in browser's native PDF tab">Raw PDF ↗</a>
+
+            <a class="btn btn-ghost btn-xs" href="{{ download_url }}" title="Download original file">↓</a>
+        </div>
+    </header>
+
+    <aside id="bookmarks-drawer" class="bookmarks-drawer" hidden>
+        <div class="drawer-head">
+            <strong>Bookmarks</strong>
+            <button type="button" id="bookmarks-close-btn" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+        <form id="bookmark-form" class="bookmark-form">
+            <input type="text" id="bookmark-label-input" placeholder="Note for current page (optional)…">
+            <button type="submit" class="btn btn-primary btn-sm">+ Save Current Page</button>
+        </form>
+        <ul id="bookmarks-list" class="bookmarks-list">
+            {% for bm in bookmarks %}
+            <li data-bookmark-id="{{ bm.id }}">
+                <button type="button" class="bm-jump" data-page="{{ bm.page }}">
+                    <strong>p. {{ bm.page }}</strong>
+                    {% if !bm.label.is_empty() %}<span>{{ bm.label }}</span>{% endif %}
+                </button>
+                <button type="button" class="bm-del" data-bookmark-id="{{ bm.id }}" title="Delete bookmark">✕</button>
+            </li>
+            {% endfor %}
+        </ul>
+    </aside>
+
+    <main class="reader-stage">
+        {% if pdfjs_available %}
+        <iframe id="pdfjs-frame"
+                class="pdfjs-frame"
+                src="{{ pdfjs_iframe_url }}"
+                title="{{ title }}"></iframe>
+        {% else %}
+        <div class="pdfjs-fallback-banner">
+            Mozilla PDF.js static files were not found in <code>PDFJS_DIR</code>; using browser native PDF frame.
+            Run <code>./scripts/fetch-pdfjs.sh</code> (or run via Docker) for full PDF.js + auto page tracking.
+        </div>
+        <iframe class="pdfjs-frame"
+                src="{{ raw_pdf_url }}#page={{ initial_page }}"
+                title="{{ title }}"></iframe>
+        {% endif %}
+    </main>
+
+    <script src="{{ base_path }}/static/js/reader.js" defer></script>
+</body>
+</html>

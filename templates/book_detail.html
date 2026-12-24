@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+
+{% block title %}{{ title }} — Librarian{% endblock %}
+
+{% block content %}
+<div class="breadcrumb">
+    <a href="{{ base_path }}/">← Back to Library</a>
+</div>
+
+<section class="detail-layout">
+    <div class="detail-cover-col">
+        <div class="detail-cover-frame">
+            <img src="{{ base_path }}/books/{{ id }}/cover" alt="{{ title }}">
+        </div>
+
+        <div class="detail-primary-actions">
+            {% if readable %}
+            <a class="btn btn-primary btn-block" href="{{ base_path }}/read/{{ id }}">
+                {% match progress %}
+                    {% when Some with (p) %}Continue Reading (Page {{ p.current_page }})
+                    {% when None %}{% if needs_conversion %}Convert &amp; Read ({{ preferred_format }} → PDF){% else %}Read PDF in Browser{% endif %}
+                {% endmatch %}
+            </a>
+            {% if !needs_conversion %}
+            <a class="btn btn-ghost btn-block"
+               href="{{ base_path }}/books/{{ id }}/file.pdf{% match progress %}{% when Some with (p) %}#page={{ p.current_page }}{% when None %}{% endmatch %}"
+               target="_blank"
+               rel="noopener">Open Raw PDF in Native Tab ↗</a>
+            {% endif %}
+            {% endif %}
+            <button class="fav-btn fav-btn-wide{% if is_favorite %} is-fav{% endif %}"
+                    hx-post="{{ base_path }}/api/books/{{ id }}/favorite"
+                    hx-swap="outerHTML">
+                {% if is_favorite %}★{% else %}☆{% endif %}
+            </button>
+        </div>
+
+        {% match progress %}
+        {% when Some with (p) %}
+        <div class="detail-progress-box">
+            <div class="detail-progress-head">
+                <span>Reading Progress</span>
+                <strong>
+                    Page {{ p.current_page }}{% match p.total_pages %}{% when Some with (tot) %} / {{ tot }} ({{ progress_percent }}%){% when None %}{% endmatch %}
+                </strong>
+            </div>
+            {% if progress_percent > 0 %}
+            <div class="progress-track">
+                <div class="progress-fill" style="width: {{ progress_percent }}%"></div>
+            </div>
+            {% endif %}
+        </div>
+        {% when None %}{% endmatch %}
+    </div>
+
+    <div class="detail-meta-col">
+        <h1 class="detail-title">{{ title }}</h1>
+
+        <div class="detail-authors">
+            {% if authors.is_empty() %}
+                <span>Unknown Author</span>
+            {% else %}
+                {% for a in authors %}
+                    <a class="author-link" href="{{ base_path }}/books?author={{ a.encoded }}">{{ a.name }}</a>{% if !loop.last %}, {% endif %}
+                {% endfor %}
+            {% endif %}
+        </div>
+
+        <dl class="meta-table">
+            {% match series %}
+            {% when Some with (s) %}
+            <dt>Series</dt>
+            <dd><a href="{{ base_path }}/books?series={{ s.encoded }}">{{ s.name }}</a> #{{ series_index }}</dd>
+            {% when None %}{% endmatch %}
+
+            {% if !publisher.is_empty() %}
+            <dt>Publisher</dt>
+            <dd>{{ publisher }}</dd>
+            {% endif %}
+
+            {% if !pub_year.is_empty() %}
+            <dt>Published</dt>
+            <dd>{{ pub_year }}</dd>
+            {% endif %}
+
+            {% if !languages.is_empty() %}
+            <dt>Language</dt>
+            <dd>{{ languages }}</dd>
+            {% endif %}
+
+            <dt>Calibre ID</dt>
+            <dd>#{{ id }}</dd>
+        </dl>
+
+        {% if !tags.is_empty() %}
+        <div class="detail-tags">
+            {% for t in tags %}
+            <a class="tag-chip" href="{{ base_path }}/books?tag={{ t.encoded }}">{{ t.name }}</a>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        {% if !comment_paragraphs.is_empty() %}
+        <div class="detail-description">
+            <h2>Description</h2>
+            {% for para in comment_paragraphs %}
+            <p>{{ para }}</p>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        <div class="detail-block">
+            <h2>Available Formats</h2>
+            <div class="format-list">
+                {% for f in formats %}
+                <div class="format-row">
+                    <div>
+                        <span class="fmt-tag">{{ f.format }}</span>
+                        <span class="muted">{{ f.size_human() }}</span>
+                    </div>
+                    <a class="btn btn-ghost btn-sm" href="{{ base_path }}/books/{{ id }}/download/{{ f.format }}">Download {{ f.format }}</a>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+
+        {% if !bookmarks.is_empty() %}
+        <div class="detail-block">
+            <h2>Bookmarks ({{ bookmarks.len() }})</h2>
+            <ul class="bookmark-detail-list">
+                {% for bm in bookmarks %}
+                <li>
+                    <a href="{{ base_path }}/read/{{ id }}#page={{ bm.page }}">
+                        <strong>Page {{ bm.page }}</strong>
+                        {% if !bm.label.is_empty() %} — {{ bm.label }}{% endif %}
+                    </a>
+                </li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
+
+        {% if !identifiers.is_empty() %}
+        <div class="detail-block">
+            <h2>Identifiers</h2>
+            <div class="identifiers-row">
+                {% for ident in identifiers %}
+                <span class="chip">{{ ident.id_type }}: <strong>{{ ident.value }}</strong></span>
+                {% endfor %}
+            </div>
+        </div>
+        {% endif %}
+    </div>
+</section>
+{% endblock %}

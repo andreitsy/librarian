@@ -1,0 +1,88 @@
+<div class="results-bar">
+    <span>Showing <strong>{{ grid.books.len() }}</strong> of <strong>{{ grid.total_matched }}</strong> books</span>
+    {% if grid.total_pages > 1 %}
+    <span>Page {{ grid.page }} of {{ grid.total_pages }}</span>
+    {% endif %}
+</div>
+
+{% if grid.books.is_empty() %}
+<div class="empty-state">
+    <p>No books match the current search or filters.</p>
+    <a class="btn btn-ghost" href="{{ grid.base_path }}/">Reset filters</a>
+</div>
+{% else %}
+<div class="book-grid">
+    {% for book in grid.books %}
+    <article class="book-card">
+        <div class="cover-wrap">
+            <a href="{% if book.readable %}{{ grid.base_path }}/read/{{ book.id }}{% else %}{{ grid.base_path }}/books/{{ book.id }}{% endif %}" class="cover-link">
+                <img src="{{ grid.base_path }}/books/{{ book.id }}/cover" alt="{{ book.title }}" loading="lazy">
+            </a>
+            <span class="fmt-pill{% if book.needs_conversion %} fmt-convert{% endif %}"
+                  title="{% if book.needs_conversion %}Converts on demand to cached PDF{% else %}Native PDF{% endif %}">
+                {{ book.primary_format }}
+            </span>
+            <button class="fav-btn{% if book.is_favorite %} is-fav{% endif %}"
+                    hx-post="{{ grid.base_path }}/api/books/{{ book.id }}/favorite"
+                    hx-swap="outerHTML"
+                    title="{% if book.is_favorite %}Remove from favorites{% else %}Add to favorites{% endif %}"
+                    aria-label="Toggle favorite">{% if book.is_favorite %}★{% else %}☆{% endif %}</button>
+            {% if book.progress_percent > 0 %}
+            <div class="cover-progress" title="{{ book.progress_percent }}% read">
+                <div class="cover-progress-fill" style="width: {{ book.progress_percent }}%"></div>
+            </div>
+            {% endif %}
+        </div>
+
+        <div class="card-body">
+            <a class="card-title" href="{{ grid.base_path }}/books/{{ book.id }}" title="{{ book.title }}">{{ book.title }}</a>
+            <div class="card-author" title="{{ book.authors }}">{{ book.authors }}</div>
+            {% if !book.series_label.is_empty() %}
+            <div class="card-series">{{ book.series_label }}</div>
+            {% endif %}
+            <div class="card-footer">
+                {% if book.readable %}
+                <a class="btn btn-primary btn-xs" href="{{ grid.base_path }}/read/{{ book.id }}">
+                    {% if book.is_finished %}
+                        Done ✓
+                    {% else %}
+                        {% match book.current_page %}
+                            {% when Some with (p) %}p. {{ p }}
+                            {% when None %}Read
+                        {% endmatch %}
+                    {% endif %}
+                </a>
+                {% endif %}
+                <a class="btn btn-ghost btn-xs" href="{{ grid.base_path }}/books/{{ book.id }}">Details</a>
+            </div>
+        </div>
+    </article>
+    {% endfor %}
+</div>
+
+{% if grid.total_pages > 1 %}
+<nav class="pagination" aria-label="Pagination">
+    {% if grid.page > 1 %}
+    <a class="btn btn-ghost"
+       href="{{ grid.base_path }}/books{{ grid.prev_qs }}"
+       hx-get="{{ grid.base_path }}/books{{ grid.prev_qs }}"
+       hx-target="#book-grid-region"
+       hx-push-url="true">← Previous</a>
+    {% else %}
+    <span class="btn btn-ghost disabled">← Previous</span>
+    {% endif %}
+
+    <span class="page-indicator">Page {{ grid.page }} / {{ grid.total_pages }}</span>
+
+    {% if grid.page < grid.total_pages %}
+    <a class="btn btn-ghost"
+       href="{{ grid.base_path }}/books{{ grid.next_qs }}"
+       hx-get="{{ grid.base_path }}/books{{ grid.next_qs }}"
+       hx-target="#book-grid-region"
+       hx-push-url="true">Next →</a>
+    {% else %}
+    <span class="btn btn-ghost disabled">Next →</span>
+    {% endif %}
+</nav>
+{% endif %}
+{% endif %}

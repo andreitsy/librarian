@@ -1,0 +1,23 @@
+{% if is_failed %}
+<div class="alert-banner">
+    <strong>{{ state_label }}</strong>
+    {% if !error_message.is_empty() %}
+    <pre class="error-pre">{{ error_message }}</pre>
+    {% endif %}
+</div>
+<div class="convert-actions">
+    <a class="btn btn-primary" href="{{ base_path }}/read/{{ book_id }}">Retry Conversion</a>
+    <a class="btn btn-ghost" href="{{ download_url }}">Download Original ({{ source_format }})</a>
+</div>
+{% else %}
+<div class="converting-poll"
+     hx-get="{{ base_path }}/read/{{ book_id }}/status"
+     hx-trigger="every 1s"
+     hx-swap="outerHTML">
+    <div class="spinner" aria-hidden="true"></div>
+    <div>
+        <strong>{{ state_label }}</strong>
+        <p class="muted">First-time conversion from {{ source_format }} is cached on disk so future opens are instant.</p>
+    </div>
+</div>
+{% endif %}

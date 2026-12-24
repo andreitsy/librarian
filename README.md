@@ -1,0 +1,88 @@
+# Librarian
+
+Fast, self-hosted web book library and PDF reader written in **Rust**, built on top of any **Calibre** library directory and designed to run in Docker (standalone, behind any reverse proxy, or over Tailscale Serve).
+
+See [DESIGN.md](DESIGN.md) for the full architecture, database schema, conversion pipeline, and health/telemetry API specification.
+
+## Highlights
+
+- **Fully parametrized & portable**: Every path (`CALIBRE_DIR`, `DATA_DIR`, `PDF_CACHE_DIR`, `COVER_CACHE_DIR`, `STATE_DB_PATH`, `STATIC_DIR`, `PDFJS_DIR`), network interface (`LIBRARIAN_BIND_IP`), host/container/Tailscale port (`LIBRARIAN_PORT`, `LIBRARIAN_CONTAINER_PORT`, `TAILSCALE_PORT`), URL subpath (`BASE_PATH`), and converter binary/limit is configurable via CLI flags, environment variables, or `.env`.
+- **Read-only Calibre integration**: Mounts your Calibre folder `:ro` and reads `metadata.db` in SQLite immutable/read-only mode (safe with synced folders like Syncthing/Nextcloud/Dropbox; auto-reloads when `metadata.db` changes).
+- **Full Mozilla PDF.js viewer + Native Browser Tab**: Full TOC/outline, text search, thumbnails, two-page book spreads, dark/sepia filter, mobile support, and automatic page-progress saving — plus a 1-click **Open Raw PDF Tab** link (`<BASE_PATH>/books/{id}/file.pdf#page=N`).
+- **Unified PDF reading for all books**: Native HTTP `Range` (`206 Partial Content`) streaming for PDFs, plus on-demand cached conversion to PDF for `DJVU` (`ddjvu`), `EPUB` & `FB2` (`mutool`), and `PS` (`ps2pdf`).
+- **Pure Rust SSR + HTMX**: Single compiled binary (`Axum` + `Askama` + `rusqlite`), zero Node.js/npm build pipeline, and zero external CDN requests.
+
+## Project Layout
+
+```text
+librarian/
+├── DESIGN.md           # Full system design & architecture spec
+├── Cargo.toml          # Rust dependencies & binary configuration
+├── Dockerfile          # Multi-stage Rust builder + slim Debian runtime (PDF.js, ddjvu, mutool, ps2pdf)
+├── docker-compose.yml  # Fully parametrized container service definition
+├── .env.example        # Complete configuration template
+├── start.sh            # Launcher supporting CLI flags, env overrides, .env, and optional Tailscale Serve
+├── stop.sh             # Stop container and remove optional Tailscale Serve route
+├── templates/          # Askama compile-time HTML templates
+├── static/             # Local CSS, HTMX, reader JS, and PDF.js viewer
+└── src/                # Rust source code
+```
+
+## Configuration & Precedence
+
+Settings resolve in the following order (highest to lowest):
+
+1. **CLI arguments** (both `./start.sh --port ... --calibre-dir ...` and `librarian --port ... --calibre-dir ...`)
+2. **Caller environment variables** (`CALIBRE_DIR=/books LIBRARIAN_PORT=9000 ./start.sh`)
+3. **`.env` file** (copied from `.env.example`, or custom `--env-file <path>`)
+4. **Built-in portable defaults**
+
+### Key Parameters (`.env`)
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LIBRARIAN_BIND_IP` | `127.0.0.1` | Host IP interface for Docker port binding (`127.0.0.1` local/tailnet, `0.0.0.0` LAN) |
+| `LIBRARIAN_PORT` | `8085` | Host HTTP port |
+| `LIBRARIAN_CONTAINER_PORT` | `8080` | Internal container HTTP port (`PORT` inside binary) |
+| `BASE_PATH` | *(empty)* | Optional URL prefix when mounted under a subpath (e.g. `/books`) |
+| `USE_TAILSCALE` | `auto` | `1` = publish via Tailscale Serve, `0` = disable, `auto` = enable when Tailscale is active |
+| `TAILSCALE_PORT` | `${LIBRARIAN_PORT}` | HTTPS port published on Tailscale Serve |
+| `CALIBRE_DIR` | `./calibre` | Host path to any Calibre library directory (mounted `:ro`) |
+| `CALIBRE_METADATA_DB` | `<CALIBRE_DIR>/metadata.db` | Optional custom path to `metadata.db` (native mode / `CONTAINER_METADATA_DB` in Docker) |
+| `DATA_DIR` | `./data` | Writable directory for `state.db` and default caches |
+| `STATE_DB_PATH` | `<DATA_DIR>/state.db` | Writable SQLite file path (native mode / `CONTAINER_STATE_DB_PATH` in Docker) |
+| `PDF_CACHE_DIR` | `<DATA_DIR>/pdf-cache` | Host/process directory for converted PDFs (can be placed on separate storage) |
+| `COVER_CACHE_DIR` | `<DATA_DIR>/cover-cache` | Host/process directory for cached cover thumbnails |
+| `STATIC_DIR` | `./static` (`/app/static`) | Static web assets directory |
+| `PDFJS_DIR` | `<STATIC_DIR>/pdfjs` | Prebuilt Mozilla PDF.js distribution directory |
+| `PUID` / `PGID` | `$(id -u)` / `$(id -g)` | Unprivileged container UID/GID matching host owner of `CALIBRE_DIR` |
+| `MAX_CONCURRENT_CONVERSIONS` | `2` | Max parallel DJVU/EPUB/FB2/PS → PDF conversions |
+| `CONVERSION_TIMEOUT_SECS` | `300` | Per-book conversion timeout in seconds |
+| `MAX_PDF_CACHE_MIB` | `10240` | Max converted PDF cache size in MiB (`0` = unlimited) |
+| `DDJVU_BIN` / `DDJVU_QUALITY` | `ddjvu` / `85` | `ddjvu` executable path and JPEG quality (`1`–`100`) |
+| `MUTOOL_BIN` / `PS2PDF_BIN` | `mutool` / `ps2pdf` | `mutool` and `ps2pdf` executable paths |
+
+## Quickstart
+
+### Docker (via `.env`)
+
+```bash
+cp .env.example .env
+# Edit CALIBRE_DIR, LIBRARIAN_PORT, etc. in .env
+./start.sh
+```
+
+### Docker (ad-hoc directory & port without editing `.env`)
+
+```bash
+./start.sh --calibre-dir /path/to/calibre-library --port 8085
+# Or pointing at any other library and port without Tailscale:
+./start.sh --calibre-dir /srv/other-calibre-lib --data-dir /var/lib/librarian --bind-ip 0.0.0.0 --port 9090 --no-tailscale
+```
+
+### Native Rust Binary (development)
+
+```bash
+cargo run -- --calibre-dir /path/to/calibre-library --data-dir ./data --host 127.0.0.1 --port 8085
+cargo run -- --help
+```

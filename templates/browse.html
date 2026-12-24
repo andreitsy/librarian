@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+
+{% block title %}{{ title }} — Librarian{% endblock %}
+
+{% block content %}
+<section class="browse-header">
+    <div>
+        <h1>{{ title }}</h1>
+        <p class="muted">{{ items.len() }} entries in library</p>
+    </div>
+    <input id="facet-filter"
+           type="search"
+           placeholder="Filter {{ title }}…"
+           autocomplete="off"
+           oninput="filterFacets(this.value)">
+</section>
+
+<div id="facet-grid" class="facet-grid">
+    {% for item in items %}
+    <a class="facet-card" data-name="{{ item.name }}" href="{{ base_path }}/books?{{ param_name }}={{ item.encoded }}">
+        <span class="facet-name">{{ item.name }}</span>
+        <span class="facet-count">{{ item.count }}</span>
+    </a>
+    {% endfor %}
+</div>
+
+<script>
+    function filterFacets(q) {
+        var needle = (q || "").trim().toLowerCase();
+        document.querySelectorAll("#facet-grid .facet-card").forEach(function (el) {
+            var name = (el.getAttribute("data-name") || "").toLowerCase();
+            el.style.display = !needle || name.indexOf(needle) !== -1 ? "" : "none";
+        });
+    }
+</script>
+{% endblock %}

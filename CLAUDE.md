@@ -1,0 +1,80 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Librarian is a self-hosted web library and PDF reader for an existing Calibre library, written in Rust (axum, askama, rusqlite) and run in Docker, usually behind Tailscale Serve.
+
+## Project state
+
+Milestones 1–3 are implemented and verified end-to-end in Docker:
+- Read-only hot-reloading Calibre catalog (`src/calibre.rs`), Askama + HTMX library UI (`src/routes/pages.rs`, `templates/`), SVG cover fallback (`src/covers.rs`), Range-capable PDF streaming (`src/routes/files.rs`), and Mozilla PDF.js reader bridge (`static/js/reader.js`).
+- Writable SQLite state store (`src/state.rs`) for reading progress, bookmarks, favorites, and LRU PDF cache tracking.
+- Single-flight on-demand non-PDF → PDF converter (`src/converter.rs`) supporting `DJVU` (`ddjvu`), `EPUB`/`FB2` (`mutool`), and `PS` (`ps2pdf`).
+- `scripts/fetch-pdfjs.sh` downloads Mozilla PDF.js for native runs; `Dockerfile` bundles it automatically.
+
+Note on configuration: the Rust binary reads CLI flags and environment variables (not `.env` directly); `start.sh`, `stop.sh`, and Docker Compose load `.env`. Run natively without flags, the binary listens on `0.0.0.0:8080`.
+
+## Commands
+
+Run from the repo root: `./static` and `./data` resolve against the working directory.
+
+```bash
+cargo run -- --calibre-dir /path/to/calibre-library --host 127.0.0.1 --port 8085
+
+cargo test
+cargo test cli_overrides_env            # single test, by name substring
+cargo clippy --all-targets
+cargo fmt
+
+./start.sh --no-tailscale               # build image, start container, wait for /healthz
+./start.sh --no-tailscale --no-build    # reuse the existing image
+./stop.sh --no-tailscale
+```
+
+- Per-request logs are hidden at the default level. Set `RUST_LOG=librarian=debug,tower_http=debug` to see them.
+- With the default `USE_TAILSCALE=auto`, both scripts may run `sudo tailscale serve`, which can block on a password prompt. Hence `--no-tailscale` above.
+- Use `start.sh` rather than bare `docker compose up`. It creates the data and cache directories as the current user; Docker would create missing bind-mount directories as root, and the unprivileged container user couldn't write to them.
+
+## Architecture
+
+### Architecture overview
+
+- **Catalog** (`src/calibre.rs`): `metadata.db` is loaded into an in-memory `Arc<RwLock<CatalogSnapshot>>` that reloads transparently when the file's `(mtime, size)` changes. Search and facet filtering run in memory on the snapshot.
+- **App state** (`src/state.rs`): progress, bookmarks, favorites, and the converted PDF cache index live in Librarian's own SQLite database (`STATE_DB_PATH`, WAL mode).
+- **Reading & conversion** (`src/routes/files.rs`, `src/converter.rs`): every readable format streams as `/books/{id}/file.pdf` with HTTP Range (`206 Partial Content`) support. Native PDFs stream directly from `CALIBRE_DIR`; `DJVU`, `EPUB`, `FB2`, and `PS` convert on demand into `PDF_CACHE_DIR` with per-book single-flight deduplication, `MAX_CONCURRENT_CONVERSIONS` concurrency limit, atomic temp-file rename, and LRU eviction (`MAX_PDF_CACHE_MIB`).
+
+### Constraints
+
+- **The Calibre library is strictly read-only.** It may live in a cloud-synced folder (e.g. Syncthing, Nextcloud, Dropbox), so any write, including SQLite `-wal`/`-shm` files, can cause sync conflicts. Open `metadata.db` read-only with `mode=ro&immutable=1` and write only under `DATA_DIR` and the cache directories.
+- **`immutable=1` disables SQLite's change detection.** Open a fresh connection for each load instead of holding one open while the file may be replaced.
+- **No front-end build step and no CDN requests.** The UI is server-rendered Askama plus HTMX and plain JS. Vendor third-party assets into `static/`.
+
+### Configuration
+
+`Config` in `src/config.rs` is a hand-written CLI and env parser. Precedence is flags, then environment variables, then defaults, and unset paths derive from their parent (for example, `state_db` and both caches from `data_dir`). `from_args_and_env` takes args and env as parameters, so tests don't touch the process environment.
+
+Empty values count as unset. `docker-compose.yml` relies on this: it passes `CALIBRE_METADATA_DB`, `STATE_DB_PATH` and `PDFJS_DIR` as `""` by default so that the binary derives them.
+
+Adding a setting means updating:
+
+1. `src/config.rs`: the struct field, the `known` flag list (otherwise the flag is rejected as unknown), the `pick(...)` call and `help_text()`.
+2. `docker-compose.yml` under `environment:`. The container only receives variables listed there, so setting one in `.env` alone has no effect in Docker.
+3. `.env.example` and the parameter table in README.
+4. `start.sh`, if it should also be a host-side flag.
+
+In Docker, some variable names mean different things on each side. In `.env`, `CALIBRE_DIR`, `DATA_DIR` and the cache directories are host paths for bind mounts; Compose sets the in-container values from `CONTAINER_*` variables. As a result:
+
+- `STATE_DB_PATH` and `CALIBRE_METADATA_DB` in `.env` do nothing in Docker. Use `CONTAINER_STATE_DB_PATH` and `CONTAINER_METADATA_DB`.
+- `DDJVU_BIN`, `MUTOOL_BIN` and `PS2PDF_BIN` are passed through unchanged, so they must be valid paths inside the image.
+
+### Routing and assets
+
+- With `BASE_PATH` set, all routes nest under it; `/healthz` is also kept at the root for the container healthcheck. Templates must prefix every URL with `{{ base_path }}`, which is either empty or `/prefix` with no trailing slash.
+- Link to the home page as `{{ base_path }}`, or `/` when it is empty. With `BASE_PATH=/books`, `/books/` returns 404.
+- Askama templates are compiled into the binary, so edits need a rebuild. `static/` is read from disk at runtime.
+- The Dockerfile's builder stage copies only `Cargo.*`, `src/` and `templates/`. Any other compile-time input, such as SQL pulled in with `include_str!`, needs its own `COPY`.
+
+### Contracts outside this code
+
+- External dashboards/monitors rely on the container name `librarian`, `/healthz`, and the `/api/status` JSON, especially `calibre_readable`. Treat these as a stable interface.
+- Keep duplicated values in sync: the `PDFJS_VERSION` default (Dockerfile, `docker-compose.yml`, `.env.example`) and the `load_env_defaults` function (`start.sh`, `stop.sh`).

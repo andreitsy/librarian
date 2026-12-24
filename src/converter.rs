@@ -1,0 +1,263 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tracing::{error, info, warn};
+
+use crate::calibre::{file_mtime_and_size, Book, BookFormat};
+use crate::config::Config;
+use crate::state::StateStore;
+
+#[derive(Clone, Debug)]
+pub enum ConversionState {
+    Queued { source_format: String },
+    Converting { source_format: String },
+    Ready { pdf_path: PathBuf },
+    Failed { source_format: String, error: String },
+}
+
+#[derive(Clone)]
+pub struct PdfConverter {
+    config: Config,
+    state: StateStore,
+    semaphore: Arc<Semaphore>,
+    jobs: Arc<Mutex<HashMap<i64, ConversionState>>>,
+}
+
+impl PdfConverter {
+    pub fn new(config: Config, state: StateStore) -> Self {
+        let permits = config.max_concurrent_conversions.max(1);
+        Self {
+            config,
+            state,
+            semaphore: Arc::new(Semaphore::new(permits)),
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        let guard = self.jobs.lock().expect("converter jobs mutex poisoned");
+        guard
+            .values()
+            .filter(|s| matches!(s, ConversionState::Queued { .. } | ConversionState::Converting { .. }))
+            .count()
+    }
+
+    /// Resolve a ready-to-stream PDF path if the book is already native PDF or has a valid cached PDF.
+    pub fn ready_pdf_path(&self, book: &Book) -> Option<PathBuf> {
+        let fmt = book.preferred_readable_format()?;
+        let source_path = book.resolve_format_path(&self.config.calibre_dir, fmt)?;
+        if fmt.format == "PDF" {
+            return Some(source_path);
+        }
+
+        let (mtime, size) = file_mtime_and_size(&source_path).ok()?;
+        let entry = self.state.get_pdf_cache(book.id).ok()??;
+        let cached_path = self.config.pdf_cache_dir.join(&entry.cache_filename);
+        if entry.source_format == fmt.format
+            && entry.source_mtime == mtime
+            && entry.source_size == size
+            && cached_path.is_file()
+        {
+            let _ = self.state.touch_pdf_cache(book.id);
+            return Some(cached_path);
+        }
+        None
+    }
+
+    /// Ensure conversion is started (single-flight per `book.id`) and return current state.
+    pub fn ensure_started(&self, book: &Book) -> Option<ConversionState> {
+        if let Some(path) = self.ready_pdf_path(book) {
+            return Some(ConversionState::Ready { pdf_path: path });
+        }
+
+        let fmt = book.preferred_readable_format()?.clone();
+        let source_path = book.resolve_format_path(&self.config.calibre_dir, &fmt)?;
+
+        let mut guard = self.jobs.lock().expect("converter jobs mutex poisoned");
+        if let Some(existing) = guard.get(&book.id) {
+            match existing {
+                ConversionState::Queued { .. } | ConversionState::Converting { .. } => {
+                    return Some(existing.clone());
+                }
+                ConversionState::Ready { pdf_path } if pdf_path.is_file() => {
+                    return Some(existing.clone());
+                }
+                _ => {
+                    // Retry if previously failed or cache was evicted
+                }
+            }
+        }
+
+        let initial = ConversionState::Queued {
+            source_format: fmt.format.clone(),
+        };
+        guard.insert(book.id, initial.clone());
+        drop(guard);
+
+        let converter = self.clone();
+        let book_id = book.id;
+        tokio::spawn(async move {
+            converter.run_job(book_id, fmt, source_path).await;
+        });
+
+        Some(initial)
+    }
+
+    /// Inspect current conversion status without spawning a new conversion.
+    pub fn status(&self, book: &Book) -> Option<ConversionState> {
+        if let Some(path) = self.ready_pdf_path(book) {
+            return Some(ConversionState::Ready { pdf_path: path });
+        }
+        let guard = self.jobs.lock().expect("converter jobs mutex poisoned");
+        guard.get(&book.id).cloned()
+    }
+
+    async fn run_job(&self, book_id: i64, fmt: BookFormat, source_path: PathBuf) {
+        let permit = match self.semaphore.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+
+        {
+            let mut guard = self.jobs.lock().expect("converter jobs mutex poisoned");
+            guard.insert(
+                book_id,
+                ConversionState::Converting {
+                    source_format: fmt.format.clone(),
+                },
+            );
+        }
+
+        let result = self.convert_to_cache(book_id, &fmt, &source_path).await;
+        drop(permit);
+
+        let mut guard = self.jobs.lock().expect("converter jobs mutex poisoned");
+        match result {
+            Ok(pdf_path) => {
+                info!(book_id, format = %fmt.format, out = %pdf_path.display(), "PDF conversion complete");
+                guard.insert(book_id, ConversionState::Ready { pdf_path });
+            }
+            Err(err) => {
+                error!(book_id, format = %fmt.format, error = %err, "PDF conversion failed");
+                guard.insert(
+                    book_id,
+                    ConversionState::Failed {
+                        source_format: fmt.format,
+                        error: err.to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    async fn convert_to_cache(
+        &self,
+        book_id: i64,
+        fmt: &BookFormat,
+        source_path: &Path,
+    ) -> Result<PathBuf> {
+        let (source_mtime, source_size) = file_mtime_and_size(source_path)?;
+        tokio::fs::create_dir_all(&self.config.pdf_cache_dir).await?;
+
+        let final_name = format!("{book_id}.pdf");
+        let final_path = self.config.pdf_cache_dir.join(&final_name);
+        let tmp_path = self
+            .config
+            .pdf_cache_dir
+            .join(format!(".tmp-{book_id}-{}.pdf", std::process::id()));
+
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+
+        let mut cmd = match fmt.format.as_str() {
+            "DJVU" => {
+                let mut c = Command::new(&self.config.ddjvu_bin);
+                c.arg("-format=pdf")
+                    .arg(format!("-quality={}", self.config.ddjvu_quality))
+                    .arg(source_path)
+                    .arg(&tmp_path);
+                c
+            }
+            "EPUB" | "FB2" => {
+                let mut c = Command::new(&self.config.mutool_bin);
+                c.arg("convert")
+                    .arg("-F")
+                    .arg("pdf")
+                    .arg("-o")
+                    .arg(&tmp_path)
+                    .arg(source_path);
+                c
+            }
+            "PS" => {
+                let mut c = Command::new(&self.config.ps2pdf_bin);
+                c.arg(source_path).arg(&tmp_path);
+                c
+            }
+            other => bail!("unsupported format for automatic PDF conversion: {other}"),
+        };
+
+        cmd.kill_on_drop(true);
+        let timeout = Duration::from_secs(self.config.conversion_timeout_secs);
+        let output = tokio::time::timeout(timeout, cmd.output())
+            .await
+            .with_context(|| {
+                format!(
+                    "conversion timed out after {}s",
+                    self.config.conversion_timeout_secs
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "failed to spawn converter for {} (check DDJVU_BIN/MUTOOL_BIN/PS2PDF_BIN)",
+                    fmt.format
+                )
+            })?;
+
+        if !output.status.success() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let snippet: String = stderr.trim().chars().take(400).collect();
+            bail!(
+                "converter exited with status {}: {}",
+                output.status,
+                if snippet.is_empty() {
+                    "no stderr output"
+                } else {
+                    &snippet
+                }
+            );
+        }
+
+        let pdf_meta = tokio::fs::metadata(&tmp_path)
+            .await
+            .context("converter did not produce an output PDF")?;
+        if pdf_meta.len() == 0 {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            bail!("converter produced an empty PDF file");
+        }
+
+        tokio::fs::rename(&tmp_path, &final_path).await?;
+        self.state.upsert_pdf_cache(
+            book_id,
+            &fmt.format,
+            source_mtime,
+            source_size,
+            &final_name,
+            pdf_meta.len(),
+        )?;
+
+        if let Err(err) = self.state.evict_pdf_cache_lru(
+            &self.config.pdf_cache_dir,
+            self.config.max_pdf_cache_mib,
+            book_id,
+        ) {
+            warn!(error = %err, "LRU cache eviction failed");
+        }
+
+        Ok(final_path)
+    }
+}
