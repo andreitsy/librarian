@@ -91,6 +91,16 @@ pub async fn run_local<W: Write>(
                 let staged = TempPath::new_in(&root)?;
                 std::fs::copy(file, &*staged)
                     .with_context(|| format!("failed to copy {}", file.display()))?;
+                let staged_cover = match cover {
+                    Some(path) => {
+                        ensure!(path.is_file(), "cover file not found: {}", path.display());
+                        let staged = TempPath::new_in(&root)?;
+                        std::fs::copy(path, &*staged)
+                            .with_context(|| format!("failed to copy cover {}", path.display()))?;
+                        Some(staged)
+                    }
+                    None => None,
+                };
                 let source_name = meta
                     .filename
                     .as_deref()
@@ -104,15 +114,7 @@ pub async fn run_local<W: Write>(
                     meta.format.as_deref(),
                     source_name,
                 )?;
-                if let Some(cover_path) = cover {
-                    ensure!(
-                        cover_path.is_file(),
-                        "cover file not found: {}",
-                        cover_path.display()
-                    );
-                    let staged_cover = TempPath::new_in(&root)?;
-                    std::fs::copy(cover_path, &*staged_cover)
-                        .with_context(|| format!("failed to copy cover {}", cover_path.display()))?;
+                if let Some(staged_cover) = staged_cover {
                     local_books::set_local_book_cover(
                         &state.config.data_dir,
                         &state.catalog,
