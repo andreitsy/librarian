@@ -116,7 +116,7 @@ User data is keyed by `(book_id, book_uuid)` so a sync conflict or another libra
 | `annotated_pdfs` | `(book_id, book_uuid)` | Format, modification time and size of the file that was annotated |
 | `local_books` | book added to Librarian | UUID and metadata; its `book_id` starts at 1,000,000 |
 | `local_book_formats` | `(book_id, format)` | Name and size of the file |
-| `meta` | setting | `catalog_revision`, counted up when added books or edited metadata change, so that the server notices changes made by the CLI |
+| `meta` | setting | `catalog_revision`, counted up when added books or edited metadata change, so that the server notices changes made by the CLI, and `last_local_book_id`, so that no ID is used twice |
 | `pdf_cache` | converted book | Format, modification time and size of its source; name and size of the PDF; when it was last opened |
 
 ### 3.3 Disk Cache Directories (`/data`)
