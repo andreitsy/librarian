@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Row};
 use serde::Serialize;
 use tracing::{info, warn};
 
@@ -279,6 +279,25 @@ fn sqlite_ro_uri(path: &Path) -> String {
     format!("file:{escaped}?mode=ro&immutable=1")
 }
 
+/// Call `f` for every row of a query. A row with an unusable value is skipped, but a query that fails
+/// is an error: ignoring it would make books look as if they had no authors or files.
+fn for_each_row(
+    conn: &Connection,
+    what: &str,
+    sql: &str,
+    mut f: impl FnMut(&Row) -> rusqlite::Result<()>,
+) -> Result<()> {
+    let failed = || format!("failed to read {what}");
+    let mut stmt = conn.prepare(sql).with_context(failed)?;
+    let mut rows = stmt.query([]).with_context(failed)?;
+    while let Some(row) = rows.next().with_context(failed)? {
+        if let Err(error) = f(row) {
+            warn!(%error, "skipping an entry with an unusable value while reading {what}");
+        }
+    }
+    Ok(())
+}
+
 fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
     let uri = sqlite_ro_uri(metadata_db);
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -287,212 +306,188 @@ fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
     let conn = Connection::open_with_flags(&uri, flags)
         .with_context(|| format!("failed to open Calibre DB read-only: {}", metadata_db.display()))?;
 
-    // 1. Load books
     let mut books = Vec::new();
     let mut by_id = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, COALESCE(uuid, ''), COALESCE(title, ''), COALESCE(sort, ''),
-                    COALESCE(author_sort, ''), COALESCE(series_index, 1.0),
-                    COALESCE(pubdate, ''),
-                    COALESCE(path, ''), COALESCE(has_cover, 0)
-             FROM books
-             ORDER BY id DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let id: i64 = row.get(0)?;
-            let uuid: String = row.get(1)?;
-            let title: String = row.get(2)?;
-            let title_sort: String = row.get(3)?;
-            let author_sort: String = row.get(4)?;
-            let series_index: f64 = row.get(5)?;
-            let pubdate: String = row.get(6)?;
-            let path: String = row.get(7)?;
-            let has_cover: i64 = row.get(8)?;
-            Ok(Book {
+    for_each_row(
+        &conn,
+        "books",
+        "SELECT id, COALESCE(uuid, ''), COALESCE(title, ''), COALESCE(sort, ''),
+                COALESCE(author_sort, ''), COALESCE(series_index, 1.0),
+                COALESCE(pubdate, ''),
+                COALESCE(path, ''), COALESCE(has_cover, 0)
+         FROM books
+         ORDER BY id DESC",
+        |row| {
+            let id = row.get(0)?;
+            books.push(Book {
                 id,
-                uuid,
-                title,
-                title_sort,
-                author_sort,
+                uuid: row.get(1)?,
+                title: row.get(2)?,
+                title_sort: row.get(3)?,
+                author_sort: row.get(4)?,
                 authors: Vec::new(),
                 tags: Vec::new(),
                 series: None,
-                series_index,
+                series_index: row.get(5)?,
                 publisher: None,
                 languages: Vec::new(),
                 rating: None,
-                pubdate,
-                path,
-                has_cover: has_cover != 0,
+                pubdate: row.get(6)?,
+                path: row.get(7)?,
+                has_cover: row.get::<_, i64>(8)? != 0,
                 comment_text: String::new(),
                 identifiers: Vec::new(),
                 formats: Vec::new(),
                 search_blob: String::new(),
-            })
-        })?;
-        for row in rows {
-            let book = row?;
-            by_id.insert(book.id, books.len());
-            books.push(book);
-        }
-    }
+            });
+            by_id.insert(id, books.len() - 1);
+            Ok(())
+        },
+    )?;
 
-    // 2. Authors
     let mut author_counts: HashMap<String, usize> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
+    for_each_row(
+        &conn,
+        "authors",
         "SELECT bal.book, a.name
          FROM books_authors_link bal
          JOIN authors a ON a.id = bal.author
          ORDER BY bal.id",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
-            for (book_id, name) in rows.flatten() {
-                if let Some(&idx) = by_id.get(&book_id) {
-                    // Calibre stores a comma inside an author's name as a pipe.
-                    let name = name.replace('|', ",");
-                    *author_counts.entry(name.clone()).or_insert(0) += 1;
-                    books[idx].authors.push(name);
-                }
+        |row| {
+            let name: String = row.get(1)?;
+            if let Some(&idx) = by_id.get(&row.get(0)?) {
+                // Calibre stores a comma inside an author's name as a pipe.
+                let name = name.replace('|', ",");
+                *author_counts.entry(name.clone()).or_insert(0) += 1;
+                books[idx].authors.push(name);
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
-    // 3. Tags
     let mut tag_counts: HashMap<String, usize> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
+    for_each_row(
+        &conn,
+        "tags",
         "SELECT btl.book, t.name
          FROM books_tags_link btl
          JOIN tags t ON t.id = btl.tag
          ORDER BY t.name",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
-            for item in rows.flatten() {
-                if let Some(&idx) = by_id.get(&item.0) {
-                    *tag_counts.entry(item.1.clone()).or_insert(0) += 1;
-                    books[idx].tags.push(item.1);
-                }
+        |row| {
+            let name: String = row.get(1)?;
+            if let Some(&idx) = by_id.get(&row.get(0)?) {
+                *tag_counts.entry(name.clone()).or_insert(0) += 1;
+                books[idx].tags.push(name);
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
-    // 4. Series
     let mut series_counts: HashMap<String, usize> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
+    for_each_row(
+        &conn,
+        "series",
         "SELECT bsl.book, s.name
          FROM books_series_link bsl
          JOIN series s ON s.id = bsl.series",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
-            for item in rows.flatten() {
-                if let Some(&idx) = by_id.get(&item.0) {
-                    *series_counts.entry(item.1.clone()).or_insert(0) += 1;
-                    books[idx].series = Some(item.1);
-                }
+        |row| {
+            let name: String = row.get(1)?;
+            if let Some(&idx) = by_id.get(&row.get(0)?) {
+                *series_counts.entry(name.clone()).or_insert(0) += 1;
+                books[idx].series = Some(name);
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
-    // 5. Publishers
-    if let Ok(mut stmt) = conn.prepare(
+    for_each_row(
+        &conn,
+        "publishers",
         "SELECT bpl.book, p.name
          FROM books_publishers_link bpl
          JOIN publishers p ON p.id = bpl.publisher",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
-            for item in rows.flatten() {
-                if let Some(&idx) = by_id.get(&item.0) {
-                    books[idx].publisher = Some(item.1);
-                }
+        |row| {
+            if let Some(&idx) = by_id.get(&row.get(0)?) {
+                books[idx].publisher = Some(row.get(1)?);
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
-    // 6. Languages
-    if let Ok(mut stmt) = conn.prepare(
+    for_each_row(
+        &conn,
+        "languages",
         "SELECT bll.book, l.lang_code
          FROM books_languages_link bll
          JOIN languages l ON l.id = bll.lang_code",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
-            for item in rows.flatten() {
-                if let Some(&idx) = by_id.get(&item.0) {
-                    books[idx].languages.push(item.1);
-                }
+        |row| {
+            if let Some(&idx) = by_id.get(&row.get(0)?) {
+                books[idx].languages.push(row.get(1)?);
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
-    // 7. Ratings (Calibre stores 0..10 in steps of 2 -> convert to 0..5)
-    if let Ok(mut stmt) = conn.prepare(
+    // Calibre stores ratings as 0..10 in steps of 2.
+    for_each_row(
+        &conn,
+        "ratings",
         "SELECT brl.book, r.rating
          FROM books_ratings_link brl
          JOIN ratings r ON r.id = brl.rating",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
-            for item in rows.flatten() {
-                if let Some(&idx) = by_id.get(&item.0) {
-                    books[idx].rating = Some((item.1 / 2).clamp(0, 5));
-                }
+        |row| {
+            if let Some(&idx) = by_id.get(&row.get(0)?) {
+                books[idx].rating = Some((row.get::<_, i64>(1)? / 2).clamp(0, 5));
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
-    // 8. Comments (strip HTML tags safely for plain-text rendering)
-    if let Ok(mut stmt) = conn.prepare("SELECT book, text FROM comments WHERE text IS NOT NULL") {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
-            for item in rows.flatten() {
-                if let Some(&idx) = by_id.get(&item.0) {
-                    books[idx].comment_text = strip_html_to_text(&item.1);
-                }
+    for_each_row(
+        &conn,
+        "comments",
+        "SELECT book, text FROM comments WHERE text IS NOT NULL",
+        |row| {
+            if let Some(&idx) = by_id.get(&row.get(0)?) {
+                books[idx].comment_text = strip_html_to_text(&row.get::<_, String>(1)?);
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
-    // 9. Identifiers
-    if let Ok(mut stmt) = conn.prepare("SELECT book, type, val FROM identifiers") {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }) {
-            for (book_id, id_type, value) in rows.flatten() {
-                if let Some(&idx) = by_id.get(&book_id) {
-                    books[idx].identifiers.push(BookIdentifier { id_type, value });
-                }
+    for_each_row(
+        &conn,
+        "identifiers",
+        "SELECT book, type, val FROM identifiers",
+        |row| {
+            if let Some(&idx) = by_id.get(&row.get(0)?) {
+                books[idx].identifiers.push(BookIdentifier {
+                    id_type: row.get(1)?,
+                    value: row.get(2)?,
+                });
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
-    // 10. Formats (`data` table)
     let mut format_counts: BTreeMap<String, usize> = BTreeMap::new();
-    if let Ok(mut stmt) = conn.prepare(
+    for_each_row(
+        &conn,
+        "formats",
         "SELECT book, UPPER(format), name, COALESCE(uncompressed_size, 0)
          FROM data
          ORDER BY format",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        }) {
-            for (book_id, format, name, size) in rows.flatten() {
-                if let Some(&idx) = by_id.get(&book_id) {
-                    *format_counts.entry(format.clone()).or_insert(0) += 1;
-                    books[idx].formats.push(BookFormat {
-                        format,
-                        name,
-                        size: u64::try_from(size).unwrap_or(0),
-                    });
-                }
+        |row| {
+            let format: String = row.get(1)?;
+            let name = row.get(2)?;
+            let size = u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0);
+            if let Some(&idx) = by_id.get(&row.get(0)?) {
+                *format_counts.entry(format.clone()).or_insert(0) += 1;
+                books[idx].formats.push(BookFormat { format, name, size });
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     // Build pre-normalized search blobs for sub-millisecond search
     for book in &mut books {
@@ -719,5 +714,22 @@ mod tests {
             std::fs::write(&db, &intact).unwrap();
             assert!(store.snapshot().readable, "repaired after: {problem}");
         }
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+        let (_dir, db) = library_with_one_book();
+        let store = eager_store(&db);
+        let change = |sql| Connection::open(&db).unwrap().execute_batch(sql).unwrap();
+
+        change("INSERT INTO data VALUES (1, 1, 'PDF', 9, 'notes'), (2, 1, 'EPUB', 9, x'ff')");
+        let snap = store.snapshot();
+        assert!(snap.readable, "one unusable value only costs its own row");
+        assert_eq!(snap.books[0].formats.len(), 1);
+
+        change("DROP TABLE data");
+        let snap = store.snapshot();
+        assert!(!snap.readable);
+        assert_eq!(snap.books[0].formats.len(), 1, "known formats stay");
     }
 }
