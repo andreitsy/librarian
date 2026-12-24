@@ -296,7 +296,7 @@ When `BASE_PATH` is set (e.g. `/books`), all application and static routes mount
 - **Bind address & ports**: `${LIBRARIAN_BIND_IP:-127.0.0.1}:${LIBRARIAN_PORT:-8085}:${LIBRARIAN_CONTAINER_PORT:-8080}` in `docker-compose.yml`.
 - **Unprivileged execution**: Runs with `user: "${PUID}:${PGID}"` (`start.sh` auto-detects `$(id -u):$(id -g)` when unset) so any `CALIBRE_DIR` is readable without root inside the container.
 - **Parametrized volumes**:
-  - `${CALIBRE_DIR:-./calibre}:${CONTAINER_CALIBRE_DIR:-/calibre}:ro`
+  - `${CALIBRE_DIR:-./calibre}:${CONTAINER_CALIBRE_DIR:-/calibre}:ro`. If the library isn't there, such as on an unmounted drive, the container doesn't start: Docker would otherwise create an empty folder in its place.
   - `${DATA_DIR:-./data}:${CONTAINER_DATA_DIR:-/data}`
   - `${PDF_CACHE_DIR:-${DATA_DIR:-./data}/pdf-cache}:${CONTAINER_PDF_CACHE_DIR:-/data/pdf-cache}`
   - `${COVER_CACHE_DIR:-${DATA_DIR:-./data}/cover-cache}:${CONTAINER_COVER_CACHE_DIR:-/data/cover-cache}`

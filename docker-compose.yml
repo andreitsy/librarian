@@ -33,7 +33,14 @@ services:
       PS2PDF_BIN: "${PS2PDF_BIN:-ps2pdf}"
       RUST_LOG: "${RUST_LOG:-librarian=info,tower_http=info}"
     volumes:
-      - "${CALIBRE_DIR:-./calibre}:${CONTAINER_CALIBRE_DIR:-/calibre}:ro"
+      # If the library is missing, such as on an unmounted drive, don't start. The short form
+      # would have Docker create an empty folder there and serve that.
+      - type: bind
+        source: "${CALIBRE_DIR:-./calibre}"
+        target: "${CONTAINER_CALIBRE_DIR:-/calibre}"
+        read_only: true
+        bind:
+          create_host_path: false
       - "${DATA_DIR:-./data}:${CONTAINER_DATA_DIR:-/data}"
       - "${PDF_CACHE_DIR:-${DATA_DIR:-./data}/pdf-cache}:${CONTAINER_PDF_CACHE_DIR:-/data/pdf-cache}"
       - "${COVER_CACHE_DIR:-${DATA_DIR:-./data}/cover-cache}:${CONTAINER_COVER_CACHE_DIR:-/data/cover-cache}"
