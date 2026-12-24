@@ -937,6 +937,8 @@ a.note-page { color: var(--accent); }
 .note-body blockquote { border-left: 3px solid var(--border); padding-left: 0.7rem; color: var(--text-muted); }
 .note-body img { max-width: 100%; }
 
+.notes-export { margin-top: 0.75rem; }
+
 .note-edit summary { color: var(--text-muted); cursor: pointer; font-size: 0.8rem; }
 .note-edit[open] summary { margin-bottom: 0.45rem; }
 

@@ -176,7 +176,7 @@ pub async fn download_original(
     }
 }
 
-fn sanitize_filename(title: &str, fallback_id: i64) -> String {
+pub fn sanitize_filename(title: &str, fallback_id: i64) -> String {
     let cleaned: String = title
         .chars()
         .map(|c| match c {
@@ -194,7 +194,7 @@ fn sanitize_filename(title: &str, fallback_id: i64) -> String {
     }
 }
 
-fn content_disposition(kind: &str, utf8_filename: &str) -> Option<HeaderValue> {
+pub fn content_disposition(kind: &str, utf8_filename: &str) -> Option<HeaderValue> {
     let ascii_fallback: String = utf8_filename
         .chars()
         .map(|c| {

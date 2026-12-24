@@ -178,6 +178,7 @@ When a user opens `/read/{id}`:
 | `POST /books/{id}/notes` | Add a note (`body`, `page`); returns its markup |
 | `PUT /books/{id}/notes/{note_id}` | Change a note. `seen` names the version that was changed; `409` if there is a newer one |
 | `DELETE /books/{id}/notes/{note_id}` | Delete a note |
+| `GET /books/{id}/notes.md` | Notes and bookmarks as one Markdown file, with the book's title, authors, tags and series as front matter |
 | `GET /authors`, `/tags`, `/series` | Browse facets with book counts |
 | `GET /read/{id}` | Reader shell embedding Mozilla PDF.js (`viewer.html?file=/books/{id}/file.pdf`) + top slim bar (Back to Library, Title, Bookmark button, Dark filter toggle, **Raw PDF** link) |
 | `GET /read/{id}/status` | HTMX polling fragment during first-time DJVU/EPUB/FB2 → PDF conversion |
@@ -253,7 +254,7 @@ librarian/
 │       ├── mod.rs          # Router assembly
 │       ├── pages.rs        # Askama SSR + HTMX handlers (library, facets, details, reader shell)
 │       ├── annotations.rs  # Saving and discarding annotations
-│       ├── notes.rs        # Adding, changing and deleting notes
+│       ├── notes.rs        # Adding, changing, deleting and exporting notes
 │       ├── files.rs        # Range-capable PDF streamer, cover endpoint, original format downloads
 │       └── api.rs          # Progress sync, bookmarks, favorites, /healthz, /api/status
 ├── templates/              # Askama HTML templates (base.html, index.html, partials/book_grid.html, reader.html, ...)

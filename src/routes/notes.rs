@@ -4,14 +4,18 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::extract::{Form, Path, State};
-use axum::http::StatusCode;
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use serde_json::json;
 
+use crate::calibre::Book;
 use crate::markdown;
+use crate::routes::files::{content_disposition, sanitize_filename};
 use crate::routes::pages::render_template;
 use crate::routes::AppState;
-use crate::state::Note;
+use crate::state::{Bookmark, Note};
 
 impl Note {
     pub fn html(&self) -> String {
@@ -125,6 +129,96 @@ pub async fn delete(
     }
 }
 
+/// The notes and bookmarks of a book as one Markdown file, for example for an Obsidian vault.
+pub async fn export(State(state): State<Arc<AppState>>, Path(book_id): Path<i64>) -> Response {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    let notes = state.state.list_notes(book_id);
+    let bookmarks = state.state.list_bookmarks(book_id);
+    match notes.and_then(|notes| Ok(as_markdown(book, &notes, &bookmarks?))) {
+        Ok(markdown) => {
+            let name = format!("{} (notes).md", sanitize_filename(&book.title, book_id));
+            let mut res = markdown.into_response();
+            let kind = HeaderValue::from_static("text/markdown; charset=utf-8");
+            res.headers_mut().insert(CONTENT_TYPE, kind);
+            if let Some(attachment) = content_disposition("attachment", &name) {
+                res.headers_mut().insert(CONTENT_DISPOSITION, attachment);
+            }
+            res
+        }
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+fn as_markdown(book: &Book, notes: &[Note], bookmarks: &[Bookmark]) -> String {
+    // JSON strings and lists are valid YAML.
+    let tags: Vec<_> = book.tags.iter().map(|t| obsidian_tag(t)).collect();
+    let mut out = format!(
+        "---\ntitle: {}\nauthors: {}\ntags: {}\n",
+        json!(book.title),
+        json!(book.authors),
+        json!(tags),
+    );
+    if let Some(series) = &book.series {
+        out += &format!(
+            "series: {}\nseries_index: {}\n",
+            json!(series),
+            book.series_index
+        );
+    }
+    out += &format!(
+        "calibre_id: {}\n---\n\n# {}\n",
+        book.id,
+        literal(&book.title)
+    );
+    out += &format!("\n{}\n", literal(&book.authors_display()));
+
+    let mut previous = None;
+    for note in notes {
+        if previous != Some(note.page) {
+            out += &match note.page {
+                Some(page) => format!("\n## Page {page}\n"),
+                None => "\n## Notes\n".to_owned(),
+            };
+        }
+        previous = Some(note.page);
+        out += &format!("\n{}\n", note.body);
+    }
+
+    if !bookmarks.is_empty() {
+        out += "\n## Bookmarks\n\n";
+    }
+    for bookmark in bookmarks {
+        out += &format!("- Page {}", bookmark.page);
+        if !bookmark.label.is_empty() {
+            out += &format!(": {}", literal(&bookmark.label));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Text that isn't Markdown, so that it reads the same in a Markdown file.
+fn literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\`*_[]<>#".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Obsidian's tags can't contain spaces or punctuation.
+fn obsidian_tag(tag: &str) -> String {
+    let words = tag.split(|c: char| !c.is_alphanumeric() && !"_-/".contains(c));
+    let words: Vec<_> = words.filter(|w| !w.is_empty()).collect();
+    words.join("-")
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
@@ -170,6 +264,59 @@ mod tests {
         let res = app.send_form("PUT", "/books/1/notes/1", outdated).await;
         assert_eq!(res.status, StatusCode::CONFLICT);
         assert!(app.get("/books/1").await.text().contains("Long text"));
+    }
+
+    #[tokio::test]
+    async fn notes_can_be_exported() {
+        let app = TestApp::new(&[]);
+        for (page, body) in [
+            ("12", "Why%3F"),
+            ("", "%2A%2AGood%2A%2A"),
+            ("12", "Because."),
+        ] {
+            let form = format!("page={page}&body={body}");
+            app.send_form("POST", "/books/1/notes", &form).await;
+        }
+        for bookmark in [r#"{"page": 3}"#, r#"{"page": 5, "label": "f*(x)"}"#] {
+            app.send_json("POST", "/api/books/1/bookmarks", bookmark)
+                .await;
+        }
+        let file = app.get("/books/1/notes.md").await;
+        let name = file.header("content-disposition").unwrap();
+        assert!(name.ends_with("Quantum%20Notes%20%28notes%29.md"), "{name}");
+        assert_eq!(
+            file.text(),
+            r#"---
+title: "Quantum Notes"
+authors: ["Doe, Jane","John Smith"]
+tags: ["Physics"]
+calibre_id: 1
+---
+
+# Quantum Notes
+
+Doe, Jane & John Smith
+
+## Notes
+
+**Good**
+
+## Page 12
+
+Why?
+
+Because.
+
+## Bookmarks
+
+- Page 3
+- Page 5: f\*(x)
+"#
+        );
+        assert_eq!(
+            super::obsidian_tag("Science & Math, 2nd"),
+            "Science-Math-2nd"
+        );
     }
 
     #[tokio::test]

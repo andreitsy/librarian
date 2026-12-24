@@ -161,6 +161,9 @@
         <div class="detail-block">
             <h2>Notes</h2>
             {% call ui::notes(base_path, id, notes) %}
+            <div class="btn-row notes-export">
+                <a class="btn btn-ghost btn-sm" href="{{ base_path }}/books/{{ id }}/notes.md">Download Notes and Bookmarks (Markdown)</a>
+            </div>
         </div>
 
         {% if !identifiers.is_empty() %}

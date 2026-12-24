@@ -57,6 +57,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/books", get(pages::books_list))
         .route("/books/{id}", get(pages::book_detail))
         .route("/books/{id}/notes", post(notes::add))
+        .route("/books/{id}/notes.md", get(notes::export))
         .route(
             "/books/{id}/notes/{note_id}",
             put(notes::update).delete(notes::delete),
