@@ -94,7 +94,7 @@ impl Config {
             "",
             "CONVERTER & TUNING OPTIONS:",
             "  --max-conversions <N>            Max parallel PDF conversions [env: MAX_CONCURRENT_CONVERSIONS, default: 2]",
-            "  --conversion-timeout-secs <SEC>  Conversion subprocess timeout [env: CONVERSION_TIMEOUT_SECS, default: 300]",
+            "  --conversion-timeout-secs <SEC>  Conversion subprocess timeout [env: CONVERSION_TIMEOUT_SECS, default: 900]",
             "  --max-pdf-cache-mib <MIB>        Max PDF cache size in MiB, 0=unlimited [env: MAX_PDF_CACHE_MIB, default: 10240]",
             "  --catalog-refresh-secs <SEC>     metadata.db change check interval [env: CATALOG_REFRESH_SECS, default: 5]",
             "  --page-size <N>                  Books per catalog page [env: PAGE_SIZE, default: 48]",
@@ -252,7 +252,7 @@ impl Config {
         .max(1);
         let conversion_timeout_secs = parse_num(
             pick("--conversion-timeout-secs", &["CONVERSION_TIMEOUT_SECS"]),
-            300u64,
+            900u64,
             "CONVERSION_TIMEOUT_SECS",
         )?
         .max(5);

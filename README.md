@@ -57,7 +57,7 @@ Settings resolve in the following order (highest to lowest):
 | `PDFJS_DIR` | `<STATIC_DIR>/pdfjs` | Prebuilt Mozilla PDF.js distribution directory |
 | `PUID` / `PGID` | `$(id -u)` / `$(id -g)` | Unprivileged container UID/GID matching host owner of `CALIBRE_DIR` |
 | `MAX_CONCURRENT_CONVERSIONS` | `2` | Max parallel DJVU/EPUB/FB2/PS → PDF conversions |
-| `CONVERSION_TIMEOUT_SECS` | `300` | Per-book conversion timeout in seconds |
+| `CONVERSION_TIMEOUT_SECS` | `900` | Per-book conversion timeout in seconds |
 | `MAX_PDF_CACHE_MIB` | `10240` | Max converted PDF cache size in MiB (`0` = unlimited) |
 | `DDJVU_BIN` / `DDJVU_QUALITY` | `ddjvu` / `85` | `ddjvu` executable path and JPEG quality (`1`–`100`) |
 | `MUTOOL_BIN` / `PS2PDF_BIN` | `mutool` / `ps2pdf` | `mutool` and `ps2pdf` executable paths |
