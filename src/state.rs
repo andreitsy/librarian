@@ -191,11 +191,17 @@ impl StateStore {
             .map(ToOwned::to_owned)
             .or_else(|| existing.as_ref().map(|e| e.zoom.clone()))
             .unwrap_or_else(|| "page-width".to_string());
-        let resolved_finished = is_finished.unwrap_or_else(|| {
-            match resolved_total {
-                Some(total) if total > 1 && page >= total => true,
-                _ => existing.as_ref().map(|e| e.is_finished).unwrap_or(false),
-            }
+        // Arriving at the last page finishes a book, and leaving it again undoes that. Anywhere else
+        // the flag was set by hand, so page turns don't touch it.
+        let at_end = |page: i64, total: Option<i64>| total.is_some_and(|t| t > 1 && page >= t);
+        let was_at_end = existing
+            .as_ref()
+            .is_some_and(|e| at_end(e.current_page, e.total_pages));
+        let is_at_end = at_end(page, resolved_total);
+        let resolved_finished = is_finished.unwrap_or(if is_at_end == was_at_end {
+            existing.as_ref().is_some_and(|e| e.is_finished)
+        } else {
+            is_at_end
         });
 
         conn.execute(
@@ -228,6 +234,20 @@ impl StateStore {
             is_finished: resolved_finished,
             updated_at: now,
         })
+    }
+
+    /// Mark a book as finished, or as still being read. Returns the new value.
+    pub fn toggle_finished(&self, book_id: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        let finished: Option<i64> = conn
+            .query_row(
+                "UPDATE reading_progress SET is_finished = 1 - is_finished
+                 WHERE book_id = ?1 RETURNING is_finished",
+                params![book_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(finished == Some(1))
     }
 
     pub fn list_bookmarks(&self, book_id: i64) -> Result<Vec<Bookmark>> {
@@ -470,13 +490,12 @@ fn row_to_progress(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReadingProgress> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
 
     #[test]
     fn progress_bookmarks_and_favorites_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("librarian-state-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let db = dir.join("state.db");
-        let store = StateStore::open(&db).unwrap();
+        let dir = TestDir::new();
+        let store = StateStore::open(&dir.join("state.db")).unwrap();
 
         let p = store
             .upsert_progress(42, "uuid-42", 15, Some(100), Some("1.25"), None)
@@ -493,7 +512,29 @@ mod tests {
         assert!(store.toggle_favorite(42).unwrap());
         assert!(store.is_favorite(42).unwrap());
         assert!(!store.toggle_favorite(42).unwrap());
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn finished_follows_the_last_page_unless_set_by_hand() {
+        let dir = TestDir::new();
+        let store = StateStore::open(&dir.join("state.db")).unwrap();
+        let turn_to = |page| {
+            let saved = store.upsert_progress(1, "uuid-1", page, Some(100), None, None);
+            saved.unwrap().is_finished
+        };
+
+        assert!(!turn_to(99));
+        assert!(turn_to(100), "reaching the last page finishes the book");
+        assert!(!turn_to(99), "leaving it again does not");
+
+        assert!(store.toggle_finished(1).unwrap());
+        assert!(turn_to(98), "a book finished by hand stays finished");
+        assert!(store.get_continue_reading(8).unwrap().is_empty());
+        assert!(!store.toggle_finished(1).unwrap());
+        assert_eq!(store.get_continue_reading(8).unwrap().len(), 1);
+
+        assert!(turn_to(100));
+        assert!(!store.toggle_finished(1).unwrap());
+        assert!(!turn_to(100), "reopening the last page keeps the choice");
     }
 }

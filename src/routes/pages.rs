@@ -235,7 +235,7 @@ struct ConversionStatusTemplate {
     is_failed: bool,
 }
 
-fn render_template<T: Template>(tpl: T) -> Response {
+pub fn render_template<T: Template>(tpl: T) -> Response {
     match tpl.render() {
         Ok(html) => (StatusCode::OK, Html(html)).into_response(),
         Err(err) => (

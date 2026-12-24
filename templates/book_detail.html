@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "macros.html" as ui %}
 
 {% block title %}{{ title }} — Librarian{% endblock %}
 
@@ -49,6 +50,7 @@
                 <div class="progress-fill" style="width: {{ progress_percent }}%"></div>
             </div>
             {% endif %}
+            {% call ui::finished_control(base_path, id, p.is_finished) %}
         </div>
         {% when None %}{% endmatch %}
     </div>

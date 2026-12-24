@@ -67,6 +67,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .put(api::put_progress)
                 .post(api::put_progress),
         )
+        .route("/api/books/{id}/finished", post(api::toggle_finished))
         .route(
             "/api/books/{id}/bookmarks",
             get(api::list_bookmarks).post(api::add_bookmark),

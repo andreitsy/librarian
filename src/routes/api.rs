@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use askama::Template;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use crate::routes::pages::render_template;
 use crate::routes::AppState;
 use crate::time_util::format_bytes;
 
@@ -107,6 +109,31 @@ pub async fn put_progress(
     }
 }
 
+#[derive(Template)]
+#[template(
+    source = r#"{% import "macros.html" as ui %}{% call ui::finished_control(base_path, id, is_finished) %}"#,
+    ext = "html"
+)]
+struct FinishedControl<'a> {
+    base_path: &'a str,
+    id: i64,
+    is_finished: bool,
+}
+
+pub async fn toggle_finished(
+    State(state): State<Arc<AppState>>,
+    Path(book_id): Path<i64>,
+) -> Response {
+    match state.state.toggle_finished(book_id) {
+        Ok(is_finished) => render_template(FinishedControl {
+            base_path: &state.config.base_path,
+            id: book_id,
+            is_finished,
+        }),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 pub async fn list_bookmarks(
     State(state): State<Arc<AppState>>,
     Path(book_id): Path<i64>,
@@ -165,4 +192,25 @@ pub async fn toggle_favorite(
     }
 
     Json(serde_json::json!({ "book_id": book_id, "favorite": is_fav })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::TestApp;
+
+    #[tokio::test]
+    async fn a_finished_book_can_go_back_to_continue_reading() {
+        let app = TestApp::new(&[]);
+        let last_page = r#"{"current_page": 9, "total_pages": 9}"#;
+        app.send_json("PUT", "/api/books/1/progress", last_page)
+            .await;
+        let shelf = "Continue Reading";
+        assert!(!app.get("/").await.text().contains(shelf));
+        let book = app.get("/books/1").await.text();
+        assert!(book.contains("Mark as unfinished"));
+
+        let button = app.send_json("POST", "/api/books/1/finished", "").await;
+        assert!(button.text().contains("Mark as finished"));
+        assert!(app.get("/").await.text().contains(shelf));
+    }
 }

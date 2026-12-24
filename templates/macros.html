@@ -1,0 +1,12 @@
+{# Controls that swap themselves for the server's answer, so pages and the API render the same markup. #}
+
+{% macro finished_control(base_path, id, is_finished) %}
+<div class="finished-control">
+    {% if is_finished %}<span>Finished ✓</span>{% endif %}
+    <button type="button"
+            class="btn btn-ghost btn-sm"
+            hx-post="{{ base_path }}/api/books/{{ id }}/finished"
+            hx-target="closest .finished-control"
+            hx-swap="outerHTML">{% if is_finished %}Mark as unfinished{% else %}Mark as finished{% endif %}</button>
+</div>
+{% endmacro %}
