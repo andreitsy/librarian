@@ -19,6 +19,7 @@ See [DESIGN.md](DESIGN.md) for the full architecture, database schema, conversio
 
 ```text
 librarian/
+├── LICENSE             # MIT
 ├── DESIGN.md           # Full system design & architecture spec
 ├── Cargo.toml          # Rust dependencies & binary configuration
 ├── Dockerfile          # Multi-stage Rust builder + slim Debian runtime (PDF.js, ddjvu, mutool, ps2pdf)
@@ -103,3 +104,7 @@ cargo test
 ```
 
 Converting other formats to PDF needs `ddjvu` (DjVuLibre), `mutool` (MuPDF) and `ps2pdf` (Ghostscript). The Docker image contains all three.
+
+## License
+
+[MIT](LICENSE). `static/js/htmx.min.js` is [htmx](https://htmx.org), under its own license (Zero-Clause BSD). PDF.js (Apache 2.0) and the converters are not part of this repository. The Docker build downloads them.

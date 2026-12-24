@@ -3,6 +3,7 @@ name = "librarian"
 version = "0.1.0"
 edition = "2021"
 description = "Fast self-hosted Calibre web book library and PDF reader"
+license = "MIT"
 
 [dependencies]
 anyhow = "1"
