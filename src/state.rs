@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::calibre::CatalogSnapshot;
-use crate::time_util::now_rfc3339;
+use crate::time_util::{format_rfc3339, now_rfc3339};
 
 const CURRENT_SCHEMA_VERSION: i64 = 2;
 
@@ -658,11 +659,19 @@ impl StateStore {
         .map_err(Into::into)
     }
 
+    /// Note that a converted PDF is in use. The reader asks for a book in many small parts, and each
+    /// change waits for the disk, so this is only accurate to a minute.
     pub fn touch_pdf_cache(&self, book_id: i64) -> Result<()> {
+        let now = SystemTime::now();
         let conn = self.conn.lock().expect("state db mutex poisoned");
         conn.execute(
-            "UPDATE pdf_cache SET last_accessed_at = ?1 WHERE book_id = ?2",
-            params![now_rfc3339(), book_id],
+            "UPDATE pdf_cache SET last_accessed_at = ?1
+             WHERE book_id = ?2 AND last_accessed_at NOT BETWEEN ?3 AND ?1",
+            params![
+                format_rfc3339(now),
+                book_id,
+                format_rfc3339(now - Duration::from_secs(60)),
+            ],
         )?;
         Ok(())
     }
@@ -1031,6 +1040,30 @@ mod tests {
         assert!(turn_to(100));
         assert!(!store.toggle_finished(1, "uuid-1").unwrap());
         assert!(!turn_to(100), "reopening the last page keeps the choice");
+    }
+
+    #[test]
+    fn use_of_the_cache_is_noted_once_a_minute() {
+        let dir = TestDir::new();
+        let store = StateStore::open(&dir.join("state.db")).unwrap();
+        store.upsert_pdf_cache(1, "PS", 0, 0, "1.pdf", 10).unwrap();
+        let changes = || store.conn.lock().unwrap().total_changes();
+        let set = |time: &str| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE pdf_cache SET last_accessed_at = ?1", [time])
+                .unwrap();
+        };
+
+        let before = changes();
+        store.touch_pdf_cache(1).unwrap();
+        assert_eq!(changes(), before, "it was just used");
+        // Long ago, or when the clock was wrong
+        for time in ["2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"] {
+            set(time);
+            let before = changes();
+            store.touch_pdf_cache(1).unwrap();
+            assert_eq!(changes(), before + 1, "{time}");
+        }
     }
 
     #[test]
