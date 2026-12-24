@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use rusqlite::Connection;
@@ -85,6 +85,13 @@ pub struct TestApp {
 
 pub struct TestResponse {
     pub status: StatusCode,
+    pub body: Vec<u8>,
+}
+
+impl TestResponse {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
 }
 
 impl TestApp {
@@ -139,11 +146,25 @@ impl TestApp {
         let res = self.router.clone().oneshot(req).await.unwrap();
         TestResponse {
             status: res.status(),
+            body: to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
         }
     }
 
     pub async fn get(&self, uri: &str) -> TestResponse {
         self.send(Request::get(uri).body(Body::empty()).unwrap())
             .await
+    }
+
+    pub async fn send_json(&self, method: &str, uri: &str, json: &str) -> TestResponse {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(json.to_owned()))
+            .unwrap();
+        self.send(req).await
     }
 }

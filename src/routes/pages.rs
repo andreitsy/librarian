@@ -596,6 +596,18 @@ pub async fn browse_series(State(state): State<Arc<AppState>>) -> Response {
     render_browse(&state, "series", "Series", "series", &snap.series)
 }
 
+/// Convert a saved zoom to the value PDF.js expects in its URL.
+///
+/// `reader.js` saves a preset name or a scale factor (`1.25`). The URL takes a percentage (`125`).
+fn viewer_zoom(saved: &str) -> String {
+    match saved.parse::<f64>() {
+        // The range the viewer's own zoom buttons cover. Anything outside it isn't a real choice.
+        Ok(scale) if (0.1..=10.0).contains(&scale) => format!("{:.0}", scale * 100.0),
+        Ok(_) => "page-width".to_string(),
+        Err(_) => saved.to_string(),
+    }
+}
+
 pub async fn reader(
     State(state): State<Arc<AppState>>,
     Path(book_id): Path<i64>,
@@ -651,7 +663,7 @@ pub async fn reader(
         let pdfjs_iframe_url = format!(
             "{base}/static/pdfjs/web/viewer.html?file={}#page={initial_page}&zoom={}",
             url_encode(&raw_pdf_url),
-            url_encode(&initial_zoom)
+            url_encode(&viewer_zoom(&initial_zoom))
         );
 
         return render_template(ReaderTemplate {
@@ -766,5 +778,31 @@ pub async fn conversion_status(
             error_message: String::new(),
             is_failed: true,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::TestApp;
+
+    #[tokio::test]
+    async fn reader_reopens_at_the_saved_zoom() {
+        let app = TestApp::new(&[]);
+        for (saved, in_url) in [
+            ("1.25", "zoom=125"),
+            ("0.67", "zoom=67"),
+            ("page-fit", "zoom=page-fit"),
+            // Left behind by versions that wrote the scale into the URL unconverted.
+            ("0.01", "zoom=page-width"),
+        ] {
+            let progress = format!(r#"{{"current_page": 3, "total_pages": 9, "zoom": "{saved}"}}"#);
+            app.send_json("PUT", "/api/books/1/progress", &progress)
+                .await;
+            let page = app.get("/read/1").await.text();
+            assert!(
+                page.contains(&format!("{in_url}\"")),
+                "saved zoom {saved} should open with {in_url}"
+            );
+        }
     }
 }
