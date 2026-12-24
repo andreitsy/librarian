@@ -39,7 +39,7 @@ cargo fmt
 
 ### Architecture overview
 
-- **Catalog** (`src/calibre.rs`): `metadata.db` is loaded into an in-memory `Arc<RwLock<CatalogSnapshot>>` that reloads transparently when the file's `(mtime, size)` changes. Search and facet filtering run in memory on the snapshot.
+- **Catalog** (`src/calibre.rs`): `metadata.db` is loaded into an in-memory `Arc<RwLock<CatalogSnapshot>>` that reloads transparently when the file's `(mtime, size)` changes. While the file can't be read, the last known books stay available and `readable` is false. Search and facet filtering run in memory on the snapshot.
 - **App state** (`src/state.rs`): progress, bookmarks, favorites, and the converted PDF cache index live in Librarian's own SQLite database (`STATE_DB_PATH`, WAL mode).
 - **Reading & conversion** (`src/routes/files.rs`, `src/converter.rs`): every readable format streams as `/books/{id}/file.pdf` with HTTP Range (`206 Partial Content`) support. Native PDFs stream directly from `CALIBRE_DIR`; `DJVU`, `EPUB`, `FB2`, and `PS` convert on demand into `PDF_CACHE_DIR` with per-book single-flight deduplication, `MAX_CONCURRENT_CONVERSIONS` concurrency limit, atomic temp-file rename, and LRU eviction (`MAX_PDF_CACHE_MIB`).
 

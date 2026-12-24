@@ -176,7 +176,10 @@ struct FileStamp {
 
 struct InnerCatalog {
     snapshot: Arc<CatalogSnapshot>,
+    /// The version of the file that `snapshot` was read from, or `None` while it can't be read.
     last_stamp: Option<FileStamp>,
+    /// Why the file can't be read. Kept so that a lasting problem is logged only once.
+    last_error: Option<String>,
     last_checked: Instant,
 }
 
@@ -189,36 +192,18 @@ pub struct CatalogStore {
 
 impl CatalogStore {
     pub fn new(metadata_db: PathBuf, refresh_secs: u64) -> Self {
-        let stamp = read_file_stamp(&metadata_db);
-        let (snapshot, last_stamp) = match load_snapshot(&metadata_db) {
-            Ok(snap) => {
-                info!(
-                    books = snap.books.len(),
-                    db = %metadata_db.display(),
-                    "loaded Calibre catalog snapshot"
-                );
-                (Arc::new(snap), stamp)
-            }
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    db = %metadata_db.display(),
-                    "Calibre metadata.db unavailable at startup; starting in degraded mode"
-                );
-                // No stamp, so that the next check tries again even if the file has not changed.
-                (Arc::new(CatalogSnapshot::empty()), None)
-            }
-        };
-
-        Self {
+        let store = Self {
             metadata_db,
             refresh_interval: Duration::from_secs(refresh_secs.max(1)),
             inner: Arc::new(RwLock::new(InnerCatalog {
-                snapshot,
-                last_stamp,
+                snapshot: Arc::new(CatalogSnapshot::empty()),
+                last_stamp: None,
+                last_error: None,
                 last_checked: Instant::now(),
             })),
-        }
+        };
+        store.refresh();
+        store
     }
 
     /// Return the current catalog snapshot, hot-reloading transparently if `metadata.db`
@@ -230,50 +215,58 @@ impl CatalogStore {
                 return Arc::clone(&guard.snapshot);
             }
         }
+        self.refresh()
+    }
 
-        let current_stamp = read_file_stamp(&self.metadata_db);
+    /// Load the library if its file has changed. While the file can't be read, the last known books
+    /// stay available, marked as not readable, and every check tries again.
+    fn refresh(&self) -> Arc<CatalogSnapshot> {
+        let stamp = read_file_stamp(&self.metadata_db);
         let mut guard = self.inner.write().expect("catalog rwlock poisoned");
         guard.last_checked = Instant::now();
 
-        if current_stamp != guard.last_stamp {
-            match current_stamp {
-                Some(_) => match load_snapshot(&self.metadata_db) {
-                    Ok(snap) => {
-                        info!(
-                            books = snap.books.len(),
-                            db = %self.metadata_db.display(),
-                            "reloaded Calibre catalog after metadata.db update"
-                        );
-                        guard.snapshot = Arc::new(snap);
-                        guard.last_stamp = current_stamp;
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "failed to reload Calibre metadata.db; keeping previous snapshot");
-                    }
-                },
-                None => {
-                    warn!(db = %self.metadata_db.display(), "Calibre metadata.db disappeared; marking degraded");
-                    guard.snapshot = Arc::new(CatalogSnapshot::empty());
-                    guard.last_stamp = None;
+        if matches!(stamp, Ok(stamp) if guard.last_stamp == Some(stamp)) {
+            return Arc::clone(&guard.snapshot);
+        }
+        match stamp.and_then(|stamp| Ok((stamp, load_snapshot(&self.metadata_db)?))) {
+            Ok((stamp, snap)) => {
+                info!(
+                    books = snap.books.len(),
+                    db = %self.metadata_db.display(),
+                    "loaded Calibre catalog snapshot"
+                );
+                guard.snapshot = Arc::new(snap);
+                guard.last_stamp = Some(stamp);
+                guard.last_error = None;
+            }
+            Err(err) => {
+                let error = format!("{err:#}");
+                if guard.last_error.as_ref() != Some(&error) {
+                    warn!(%error, "cannot read the Calibre library; keeping the last known books");
                 }
+                if guard.snapshot.readable {
+                    Arc::make_mut(&mut guard.snapshot).readable = false;
+                }
+                guard.last_stamp = None;
+                guard.last_error = Some(error);
             }
         }
-
         Arc::clone(&guard.snapshot)
     }
 }
 
-fn read_file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
+fn read_file_stamp(path: &Path) -> Result<FileStamp> {
+    // Opening the file also notices lost permissions, which its size and time don't show.
+    let meta = std::fs::File::open(path)
+        .and_then(|file| file.metadata())
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    anyhow::ensure!(meta.is_file(), "{} is not a file", path.display());
     let dur = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .unwrap_or_default();
-    Some(FileStamp {
+    Ok(FileStamp {
         mtime_secs: dur.as_secs(),
         mtime_nanos: dur.subsec_nanos(),
         size: meta.len(),
@@ -287,10 +280,6 @@ fn sqlite_ro_uri(path: &Path) -> String {
 }
 
 fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
-    if !metadata_db.is_file() {
-        anyhow::bail!("metadata.db not found at {}", metadata_db.display());
-    }
-
     let uri = sqlite_ro_uri(metadata_db);
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
@@ -673,7 +662,11 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// A library with one book, and a store that looks at the file on every call.
+    fn set_len(path: &Path, len: u64) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_len(len).unwrap();
+    }
+
     fn library_with_one_book() -> (TestDir, PathBuf) {
         let dir = TestDir::new();
         let db = dir.join("metadata.db");
@@ -684,6 +677,7 @@ mod tests {
         (dir, db)
     }
 
+    /// A store that looks at the file on every call.
     fn eager_store(db: &Path) -> CatalogStore {
         let mut store = CatalogStore::new(db.to_path_buf(), 1);
         store.refresh_interval = Duration::ZERO;
@@ -702,5 +696,28 @@ mod tests {
         let snap = store.snapshot();
         assert!(snap.readable);
         assert_eq!(snap.books.len(), 1);
+    }
+
+    #[test]
+    fn keeps_the_books_but_reports_a_library_it_can_no_longer_read() {
+        let (_dir, db) = library_with_one_book();
+        let store = eager_store(&db);
+        let intact = std::fs::read(&db).unwrap();
+
+        let breakages: [(&str, &dyn Fn()); 3] = [
+            ("missing", &|| std::fs::remove_file(&db).unwrap()),
+            ("no permission", &|| set_mode(&db, 0o000)),
+            ("cut short", &|| set_len(&db, 4096)),
+        ];
+        for (problem, break_it) in breakages {
+            break_it();
+            let snap = store.snapshot();
+            assert!(!snap.readable, "{problem}");
+            assert_eq!(snap.books.len(), 1, "{problem}");
+
+            let _ = std::fs::remove_file(&db);
+            std::fs::write(&db, &intact).unwrap();
+            assert!(store.snapshot().readable, "repaired after: {problem}");
+        }
     }
 }

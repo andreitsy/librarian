@@ -6,6 +6,7 @@
 {% if !calibre_readable %}
 <section class="alert-banner">
     <strong>Calibre library unavailable:</strong> could not read <code>metadata.db</code>. Check that <code>CALIBRE_DIR</code> is mounted and readable.
+    {% if total_library_books > 0 %}The books below are from the last time it could be read.{% endif %}
 </section>
 {% endif %}
 
