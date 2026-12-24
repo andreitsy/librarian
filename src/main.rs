@@ -12,6 +12,7 @@ mod temp_files;
 mod test_support;
 mod time_util;
 
+use std::io::IsTerminal;
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
@@ -40,6 +41,8 @@ async fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("librarian=info,tower_http=info")),
         )
+        // Color codes would end up in log files, too.
+        .with_ansi(std::io::stdout().is_terminal())
         .init();
 
     std::fs::create_dir_all(&config.pdf_cache_dir)?;
