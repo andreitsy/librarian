@@ -93,7 +93,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 /// Ensure `.mjs` files always carry `text/javascript; charset=utf-8` for Mozilla PDF.js ES modules,
-/// and apply reasonable browser caching to static assets.
+/// and have browsers check static files for updates. The pages and scripts of one release belong
+/// together: a new page with a cached old script leaves the reader blank.
 async fn fix_static_headers(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_ascii_lowercase();
     let is_mjs = path.ends_with(".mjs");
@@ -114,14 +115,15 @@ async fn fix_static_headers(req: Request, next: Next) -> Response {
         }
         res.headers_mut()
             .entry(CACHE_CONTROL)
-            .or_insert_with(|| HeaderValue::from_static("public, max-age=3600"));
+            .or_insert_with(|| HeaderValue::from_static("no-cache"));
     }
     res
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
 
     use crate::test_support::TestApp;
 
@@ -154,6 +156,20 @@ mod tests {
         let app = TestApp::new(&[("BASE_PATH", "/library")]);
         for uri in ["/healthz", "/library/healthz", "/library", "/library/books"] {
             assert_eq!(app.get(uri).await.status, StatusCode::OK, "GET {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn browsers_check_static_files_for_updates() {
+        let app = TestApp::new(&[]);
+        for uri in ["/static/js/reader.js", "/static/pdfjs/web/viewer.html"] {
+            let first = app.get(uri).await;
+            assert_eq!(first.header("cache-control"), Some("no-cache"), "{uri}");
+
+            let since = first.header("last-modified").unwrap();
+            let again = Request::get(uri).header("if-modified-since", since);
+            let again = app.send(again.body(Body::empty()).unwrap()).await;
+            assert_eq!(again.status, StatusCode::NOT_MODIFIED, "{uri}");
         }
     }
 }
