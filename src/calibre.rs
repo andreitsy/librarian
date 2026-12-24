@@ -190,14 +190,14 @@ pub struct CatalogStore {
 impl CatalogStore {
     pub fn new(metadata_db: PathBuf, refresh_secs: u64) -> Self {
         let stamp = read_file_stamp(&metadata_db);
-        let snapshot = match load_snapshot(&metadata_db) {
+        let (snapshot, last_stamp) = match load_snapshot(&metadata_db) {
             Ok(snap) => {
                 info!(
                     books = snap.books.len(),
                     db = %metadata_db.display(),
                     "loaded Calibre catalog snapshot"
                 );
-                Arc::new(snap)
+                (Arc::new(snap), stamp)
             }
             Err(err) => {
                 warn!(
@@ -205,7 +205,8 @@ impl CatalogStore {
                     db = %metadata_db.display(),
                     "Calibre metadata.db unavailable at startup; starting in degraded mode"
                 );
-                Arc::new(CatalogSnapshot::empty())
+                // No stamp, so that the next check tries again even if the file has not changed.
+                (Arc::new(CatalogSnapshot::empty()), None)
             }
         };
 
@@ -214,7 +215,7 @@ impl CatalogStore {
             refresh_interval: Duration::from_secs(refresh_secs.max(1)),
             inner: Arc::new(RwLock::new(InnerCatalog {
                 snapshot,
-                last_stamp: stamp,
+                last_stamp,
                 last_checked: Instant::now(),
             })),
         }
@@ -629,6 +630,8 @@ pub fn file_mtime_and_size(path: &Path) -> Result<(i64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::test_support::{TestDir, CALIBRE_SCHEMA};
 
@@ -664,5 +667,40 @@ mod tests {
         assert_eq!(book.authors, vec!["Л. Д. Ландау"]);
         assert!(matches_query(book, "ландау physics djvu"));
         assert_eq!(book.preferred_readable_format().unwrap().format, "DJVU");
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A library with one book, and a store that looks at the file on every call.
+    fn library_with_one_book() -> (TestDir, PathBuf) {
+        let dir = TestDir::new();
+        let db = dir.join("metadata.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(CALIBRE_SCHEMA).unwrap();
+        conn.execute("INSERT INTO books (id, title) VALUES (1, 'Notes')", [])
+            .unwrap();
+        (dir, db)
+    }
+
+    fn eager_store(db: &Path) -> CatalogStore {
+        let mut store = CatalogStore::new(db.to_path_buf(), 1);
+        store.refresh_interval = Duration::ZERO;
+        store
+    }
+
+    // Changing permissions leaves the size and modification time of the file as they were.
+    #[test]
+    fn loads_the_library_once_it_becomes_readable() {
+        let (_dir, db) = library_with_one_book();
+        set_mode(&db, 0o000);
+        let store = eager_store(&db);
+        assert!(!store.snapshot().readable);
+
+        set_mode(&db, 0o644);
+        let snap = store.snapshot();
+        assert!(snap.readable);
+        assert_eq!(snap.books.len(), 1);
     }
 }
