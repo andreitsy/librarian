@@ -11,7 +11,7 @@
 | Format | Reader Strategy |
 | --- | --- |
 | **PDF** | Stream directly via HTTP `Range` (`206 Partial Content`) |
-| **DJVU** | Convert on demand via `ddjvu` → cached PDF in `/data/pdf-cache` |
+| **DJVU** | Convert on demand via `ddjvu` (preserving DjVu outlines via `djvused` + Ghostscript `pdfmark`) → cached PDF in `/data/pdf-cache` |
 | **EPUB** | Convert on demand via `mutool convert` → cached PDF in `/data/pdf-cache` |
 | **FB2** | Convert on demand via `mutool convert` → cached PDF in `/data/pdf-cache` |
 | **PS** | Convert on demand via `ps2pdf` → cached PDF in `/data/pdf-cache` |
@@ -102,18 +102,18 @@ Librarian loads normalized metadata from `metadata.db` into an `Arc<RwLock<Catal
 - **Search**:
   - Finds books that contain every word of the query, in any case (Cyrillic + Latin), in `title`, `authors`, `tags`, `series`, `publisher`, `identifiers`, or `formats`. Accents are not ignored. HTMX searches while you type; a request took about 10 ms with 50,000 books.
 
-### 3.2 Writable App State: `/data/state.db` (SQLite, WAL mode)
+### 3.2 Writable App State: `/data/state.db` (SQLite, WAL mode, `synchronous = FULL`)
 
-Everything refers to a book by its Calibre number (`book_id`), so each library needs its own `DATA_DIR`. The tables are created in `src/state.rs`:
+User data is keyed by `(book_id, book_uuid)` so a sync conflict or another library sharing the same `book_id` cannot attach notes, bookmarks, progress, favorites, metadata edits, or annotated copies to the wrong book. Schema upgrades run in numbered transactions via `PRAGMA user_version` in `src/state.rs`:
 
 | Table | One row per | Holds |
 | --- | --- | --- |
-| `reading_progress` | book | Current page, number of pages, zoom, finished flag, time of the last change, UUID of the book |
-| `bookmarks` | bookmark | Book, page, label, when it was added |
-| `notes` | note | Book, page (none for a note on the whole book), Markdown text, when it was written and changed |
-| `metadata_overrides` | edited field of a book | Book and its UUID, field, value as text, when it was edited |
-| `favorites` | favorite book | When it was added |
-| `annotated_pdfs` | annotated book | UUID of the book; format, modification time and size of the file that was annotated |
+| `reading_progress` | `(book_id, book_uuid)` | Current page, number of pages, zoom, finished flag, time of the last change |
+| `bookmarks` | bookmark | Book and its UUID, page, label, when it was added |
+| `notes` | note | Book and its UUID, page (none for a note on the whole book), Markdown text, revision `version`, when it was written and changed |
+| `metadata_overrides` | `(book_id, book_uuid, field)` | Edited field value as text, when it was edited |
+| `favorites` | `(book_id, book_uuid)` | When it was added |
+| `annotated_pdfs` | `(book_id, book_uuid)` | Format, modification time and size of the file that was annotated |
 | `pdf_cache` | converted book | Format, modification time and size of its source; name and size of the PDF; when it was last opened |
 
 ### 3.3 Disk Cache Directories (`/data`)
@@ -121,7 +121,8 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 ```text
 /data/
 ├── state.db              # Reading progress, bookmarks, notes, edited metadata, favorites, cache index
-├── annotated/            # Annotated copies of books: {book_id}.pdf
+├── annotated/            # Annotated copies of books: {book_id}-{uuid}.pdf
+├── library-backups/      # Preserved library PDFs saved before non-prefix write-back (when enabled)
 ├── pdf-cache/            # Converted non-PDF books: {book_id}.pdf
 └── cover-cache/          # Optional covers of your own: {book_id}.jpg (Librarian only reads them)
 ```
@@ -133,16 +134,17 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 
 ### 3.4 Annotated Copies
 
-Highlights, text, drawings and images added in the reader are saved into a copy of the PDF, `/data/annotated/{id}.pdf`. The library and `pdf-cache/` stay as they are. While a copy exists, `/books/{id}/file.pdf` serves it.
+Highlights, text, drawings and images added in the reader are saved into a copy of the PDF, `/data/annotated/{id}-{uuid}.pdf`. By default the library and `pdf-cache/` stay as they are. While a copy exists, `/books/{id}/file.pdf` serves it.
 
-- **Saving** (`static/js/annotations.js`): PDF.js returns the file as it was opened, followed by a section with the changes. Only that section is uploaded, so annotating a 270 MB book sends a few kilobytes. This happens shortly after a change, on `Ctrl+S`, with the Save button, and when the tab is hidden. A drawing in progress waits until it is finished or saved explicitly.
+- **Saving** (`static/js/annotations.js`): PDF.js returns the file as it was opened, followed by a section with the changes. Only that section is uploaded, so annotating a 270 MB book sends a few kilobytes. This happens shortly after a change, on `Ctrl+S`, with the Save button, and when the tab is hidden. A drawing in progress waits until it is finished or saved explicitly. Every save also sends the book's UUID and is refused with `409` if that ID now belongs to another book. Very large PDFs (2 GiB+, where browsers cannot allocate a contiguous `Uint8Array` in `saveDocument()`) display a notice so reading and Notes still work without a retry loop.
 - **Loading** (`static/js/loading.js`): PDF.js needs the whole book for a save, but never repeats a failed request. So the viewer's `fetch` is wrapped: when the connection is lost, it goes on where the answer broke off as soon as the server can be reached again.
 - **Versions**: An upload names the version of the PDF it is based on (modification time and size). If another tab or device has saved in the meantime, or the book's own file was replaced, the server answers `409` and the reader asks which version to keep. If the book was only converted again, the reader uploads its whole PDF without asking. The answer to a save can get lost, so uploads also carry a random name for the tab and a number: the tab that saved last may go on from there.
 - **Several devices**: When the reader is shown again, gets the focus or is back online, it checks whether there is a newer version, and loads that if nothing is unsaved.
-- **Safety**: The new copy is written to a temporary file, checked, flushed to disk and renamed over the old one.
+- **Safety**: The new copy is written to a temporary file, flushed, synced to disk, checked, and renamed over the old one.
 - **Caching**: The reader opens `file.pdf?v={version}`. That address gives exactly this version or `410 Gone`, so parts of two versions never mix and browsers may keep it for good. Without `v`, they have to ask every time.
 - **Changed while loading**: If a book is replaced before the reader has all of it, the reader opens the new version. With unsaved annotations, it says first that they can't be saved.
-- **Going back**: When the last annotation is removed, so is the copy. "Discard" on the book's page removes both at once. If the original has been replaced since, that page says so.
+- **Going back**: When the last annotation is removed, so is the copy. "Discard" on the book's page sends the copy's version and UUID so an outdated page cannot discard newer annotations. If the original has been replaced since, that page says so.
+- **Optional write-back (`ANNOTATION_WRITE_BACK`, off by default)**: When enabled (with a writable library mount), the book's page offers to write the annotated copy back over the book's native PDF in the Calibre library. If the annotated copy starts byte-for-byte with the library's present PDF, the library PDF is atomically replaced and the copy is removed. Otherwise (for example, another device wrote back different annotations or the library file was replaced), a plain write-back is refused with `409`; confirming "Write Back & Keep Previous PDF" (`keep_previous=true`) first saves a synced backup of the library's present PDF in `/data/library-backups/` (downloadable from the book's page) before replacing the library PDF.
 
 ---
 
@@ -151,7 +153,7 @@ Highlights, text, drawings and images added in the reader are saved into a copy 
 When a user opens `/read/{id}`:
 
 1. **Annotated copy exists**:
-   - Reader loads immediately; `/books/{id}/file.pdf` streams `/data/annotated/{id}.pdf`.
+   - Reader loads immediately; `/books/{id}/file.pdf` streams `/data/annotated/{id}-{uuid}.pdf`.
 2. **Native PDF exists** (`PDF` in `book.formats`):
    - Reader loads immediately; `/books/{id}/file.pdf` streams the original PDF directly from `/calibre/...`.
 3. **Cached converted PDF exists** (and matches source `mtime` + `size`):
@@ -160,6 +162,7 @@ When a user opens `/read/{id}`:
    - `/read/{id}` renders a clean HTMX conversion interstitial ("Converting to PDF…") that polls `GET /read/{id}/status` every 1s and auto-transitions into the PDF.js reader as soon as conversion finishes.
    - **Single-flight deduplication**: A shared job map (`Mutex<HashMap<BookId, ConversionState>>`) ensures concurrent requests for the same book share one conversion subprocess, guarded by a global semaphore (`MAX_CONCURRENT_CONVERSIONS=2`) so host CPU/RAM stay bounded.
    - **Atomic output**: Subprocess writes into a folder of its own, `/data/pdf-cache/.tmp-{n}/`, and the PDF is atomically `rename()`d to `/data/pdf-cache/{id}.pdf` on exit code `0`. The folder is always deleted afterwards, or at the next start.
+   - **DjVu outline preservation** (`src/djvu_outline.rs`): After `ddjvu` produces the PDF, Librarian extracts the DjVu file's native `NAVM` outline with `djvused -u -e print-outline` (and `djvused -u -e ls` when entries target page filenames) and injects UTF-16BE `pdfmark` bookmarks via Ghostscript (`gs -sDEVICE=pdfwrite -dPassThroughJPEGImages=true`). If `djvused` or `gs` is missing, times out, or fails, conversion falls back cleanly to the converted PDF without outlines.
    - **Time limit**: After `CONVERSION_TIMEOUT_SECS` (default `900`), the subprocess is stopped and the page offers to try again.
 
 | Format | Converter Command inside Container | Package (`debian:bookworm-slim`) |
@@ -182,10 +185,10 @@ When a user opens `/read/{id}`:
 | `GET /` | Home library view: **Continue Reading** strip + searchable/filterable book grid |
 | `GET /books` | Full or HTMX-partial book grid (`?q=`, `?tag=`, `?author=`, `?series=`, `?format=`, `?status=reading\|finished\|favorites`, `?sort=recent\|title\|author\|added`, `?page=`) |
 | `GET /books/{id}` | Book detail page: metadata, description, tags, series link, formats, bookmarks, Read & Download buttons |
-| `GET /books/{id}/edit` | Form for the metadata of a book. `POST` saves the fields that were changed in it, `DELETE` goes back to Calibre's metadata |
+| `GET /books/{id}/edit` | Form for the metadata of a book. `POST` saves edited fields (or returns `409` with the form again if an edited field changed elsewhere); `DELETE` goes back to Calibre's metadata |
 | `POST /books/{id}/notes` | Add a note (`body`, `page`); returns its markup |
 | `PUT /books/{id}/notes/{note_id}` | Change a note. `seen` names the version that was changed; `409` if there is a newer one |
-| `DELETE /books/{id}/notes/{note_id}` | Delete a note |
+| `DELETE /books/{id}/notes/{note_id}` | Delete a note. `seen` names the version shown; `409` if it was changed elsewhere |
 | `GET /books/{id}/notes.md` | Notes and bookmarks as one Markdown file, with the book's title, authors, tags and series as front matter |
 | `GET /authors`, `/tags`, `/series` | Browse facets with book counts |
 | `GET /read/{id}` | Reader shell embedding Mozilla PDF.js (`viewer.html?file=/books/{id}/file.pdf`) + top slim bar (Back to Library, Title, Bookmark button, Dark filter toggle, **Raw PDF** link) |
@@ -199,6 +202,7 @@ Requests that would change something are refused if they come from another websi
 | --- | --- |
 | `GET /books/{id}/file.pdf` | The PDF that the book opens with, or the version `v`. Full RFC 7233 `Range` (`206 Partial Content`, `Accept-Ranges: bytes`, `Last-Modified`) async file streaming (`tower_http::services::ServeFile`), never compressed. PDF.js shows the first page without downloading an entire 100 MB textbook upfront. |
 | `GET /books/{id}/annotated.pdf` | Downloads the annotated copy as "Title (annotated).pdf" |
+| `GET /books/{id}/backups/{filename}` | Downloads a previous library PDF preserved before a non-prefix write-back |
 | `GET /books/{id}/cover` | Serves Calibre `cover.jpg`, `{id}.jpg` from `COVER_CACHE_DIR`, both with `Cache-Control: public, max-age=86400`, or a crisp deterministic SVG book cover if none exists. That one shows the title and authors, so browsers ask for it every time. |
 | `GET /books/{id}/download/{fmt}` | Downloads original file (`PDF`, `DJVU`, `EPUB`, `FB2`, `MOBI`, `DOC`, `PS`) with clean filename. |
 
@@ -210,8 +214,9 @@ Requests that would change something are refused if they come from another websi
 | `POST /api/books/{id}/finished` | Mark as finished or unfinished (returns the updated HTMX button) |
 | `POST /api/books/{id}/bookmarks` | Add bookmark `{ page, label }`; `DELETE /api/bookmarks/{bookmark_id}` removes it |
 | `POST /api/books/{id}/favorite` | Toggle favorite status (returns updated HTMX star button) |
-| `PUT /api/books/{id}/annotated.pdf` | Save annotations: keep the first `offset` bytes of version `base` and append the body. `tab` and `number` tell whose save it is. Answers with the new version, or `409` and the current one |
-| `DELETE /api/books/{id}/annotated.pdf` | Discard the annotated copy |
+| `PUT /api/books/{id}/annotated.pdf` | Save annotations: keep the first `offset` bytes of version `base` and append the body. `uuid`, `tab` and `number` check the book and tab. Answers with the new version, or `409` and the current one |
+| `DELETE /api/books/{id}/annotated.pdf` | Discard the annotated copy (`v` and `uuid` must match the current copy, else `409`) |
+| `POST /api/books/{id}/annotated.pdf/write-back` | Opt-in (`ANNOTATION_WRITE_BACK`): write the annotated copy back to the library PDF (`v`, `uuid`, optional `keep_previous=true`) |
 | `GET /api/books/{id}/pdf-version` | The PDF that `/books/{id}/file.pdf` serves now: its `version`, whether it is `annotated`, and the `source` it was made from (format, modification time and size of the book's own file) |
 | `GET /healthz` | Lightweight `200 OK` (`ok`) for Docker `HEALTHCHECK` and `start.sh` readiness loop |
 | `GET /api/status` | Detailed JSON telemetry (`status`, `books_total`, `formats`, `in_progress_count`, `cached_pdfs`, `cache_bytes`, `calibre_readable`, `catalog_loaded_at`) |
@@ -253,6 +258,7 @@ librarian/
 │   ├── state.rs            # Writable state.db (reading progress, bookmarks, favorites, cache index)
 │   ├── annotations.rs      # Annotated copies, and which PDF a book opens with
 │   ├── converter.rs        # Single-flight async DJVU/EPUB/FB2/PS -> PDF conversion pipeline
+│   ├── djvu_outline.rs     # DjVu NAVM outline S-expression parser and Ghostscript pdfmark renderer
 │   ├── covers.rs           # Deterministic SVG cover for books without one
 │   ├── metadata.rs         # Fields of a book that can be edited, as text
 │   ├── markdown.rs         # Notes as safe HTML

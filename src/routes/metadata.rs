@@ -4,13 +4,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use askama::Template;
-use axum::extract::{Form, Path, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::extract::{Form, Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use serde::Deserialize;
 
+use crate::calibre::Book;
 use crate::metadata;
-use crate::routes::pages::render_template;
 use crate::routes::AppState;
+use crate::time_util::url_encode;
 
 #[derive(Template)]
 #[template(path = "edit.html")]
@@ -18,9 +20,12 @@ struct EditTemplate {
     base_path: String,
     active_nav: &'static str,
     id: i64,
+    book_uuid: String,
+    book_uuid_encoded: String,
     title: String,
     fields: Vec<Field>,
     changed: bool,
+    conflict: bool,
     known_series: Vec<String>,
 }
 
@@ -29,8 +34,84 @@ struct Field {
     label: &'static str,
     hint: &'static str,
     value: String,
+    /// The value currently saved when the form was rendered, sent back as `shown_<field>`.
+    shown: String,
     /// Calibre's value, if it is a different one.
     in_calibre: Option<String>,
+    /// The value changed on another device while this form was open.
+    conflict_current: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DiscardMetadataQuery {
+    #[serde(default)]
+    uuid: Option<String>,
+}
+
+fn field_meta(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "title" => ("Title", ""),
+        "authors" => ("Authors", "Separate them with &"),
+        "tags" => ("Tags", "Separate them with commas"),
+        "series" => ("Series", ""),
+        "series_index" => ("Number in the series", ""),
+        "rating" => ("Rating", ""),
+        _ => ("Description", ""),
+    }
+}
+
+fn render_edit_form(
+    state: &AppState,
+    book: &Book,
+    original: &Book,
+    known_series: Vec<String>,
+    status: StatusCode,
+    conflict_values: Option<&HashMap<&'static str, (String, bool)>>,
+) -> Response {
+    let fields: Vec<Field> = metadata::FIELDS
+        .into_iter()
+        .map(|name| {
+            let (label, hint) = field_meta(name);
+            let present = metadata::get(book, name);
+            let in_calibre = Some(metadata::get(original, name)).filter(|v| *v != present);
+            let (value, conflict_current) = match conflict_values.and_then(|m| m.get(name)) {
+                Some((typed, true)) => (typed.clone(), Some(present.clone())),
+                Some((typed, false)) => (typed.clone(), None),
+                None => (present.clone(), None),
+            };
+            Field {
+                name,
+                label,
+                hint,
+                value,
+                shown: present,
+                in_calibre,
+                conflict_current,
+            }
+        })
+        .collect();
+
+    let tpl = EditTemplate {
+        base_path: state.config.base_path.clone(),
+        active_nav: "library",
+        id: book.id,
+        book_uuid: book.uuid.clone(),
+        book_uuid_encoded: url_encode(&book.uuid),
+        title: book.title.clone(),
+        changed: fields.iter().any(|field| field.in_calibre.is_some()),
+        conflict: conflict_values.is_some(),
+        fields,
+        known_series,
+    };
+
+    match tpl.render() {
+        Ok(html) => (status, [(header::CACHE_CONTROL, "no-store")], Html(html)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("template render error: {err}"),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn form(State(state): State<Arc<AppState>>, Path(book_id): Path<i64>) -> Response {
@@ -38,54 +119,34 @@ pub async fn form(State(state): State<Arc<AppState>>, Path(book_id): Path<i64>) 
     let (Some(book), Some(original)) = (snap.get_book(book_id), snap.get_original(book_id)) else {
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
     };
-    let fields: Vec<Field> = metadata::FIELDS
-        .into_iter()
-        .map(|name| {
-            let (label, hint) = match name {
-                "title" => ("Title", ""),
-                "authors" => ("Authors", "Separate them with &"),
-                "tags" => ("Tags", "Separate them with commas"),
-                "series" => ("Series", ""),
-                "series_index" => ("Number in the series", ""),
-                "rating" => ("Rating", ""),
-                _ => ("Description", ""),
-            };
-            let value = metadata::get(book, name);
-            let in_calibre = Some(metadata::get(original, name)).filter(|v| *v != value);
-            Field {
-                name,
-                label,
-                hint,
-                value,
-                in_calibre,
-            }
-        })
-        .collect();
-
-    render_template(EditTemplate {
-        base_path: state.config.base_path.clone(),
-        active_nav: "library",
-        id: book_id,
-        title: book.title.clone(),
-        changed: fields.iter().any(|field| field.in_calibre.is_some()),
-        fields,
-        known_series: snap.series.iter().map(|s| s.name.clone()).collect(),
-    })
+    let known_series = snap.series.iter().map(|s| s.name.clone()).collect();
+    render_edit_form(&state, book, original, known_series, StatusCode::OK, None)
 }
 
 /// Save the fields that were changed in the form. For each one, the form also sends the value it
 /// showed at first: another device, or Calibre, may have changed a field that wasn't touched here.
+/// If a field that WAS edited here also changed elsewhere, refuse the save and show the form again.
 pub async fn save(
     State(state): State<Arc<AppState>>,
     Path(book_id): Path<i64>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let snap = state.catalog.snapshot();
-    let Some(original) = snap.get_original(book_id) else {
+    let (Some(book), Some(original)) = (snap.get_book(book_id), snap.get_original(book_id)) else {
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
     };
+    if form.get("book_uuid").is_some_and(|u| u != &book.uuid) {
+        return (
+            StatusCode::CONFLICT,
+            "This is now a different book in the library. Reload the page.",
+        )
+            .into_response();
+    }
 
+    let mut edited: HashMap<&'static str, (String, bool)> = HashMap::new();
+    let mut has_conflict = false;
     let mut changes = Vec::new();
+
     for field in metadata::FIELDS {
         let text = |name: &str| form.get(name).map(|text| metadata::tidy(field, text));
         let (Some(typed), Some(shown)) = (text(field), text(&format!("shown_{field}"))) else {
@@ -94,16 +155,40 @@ pub async fn save(
         if typed == shown {
             continue;
         }
+        let present = metadata::get(book, field);
+        let conflicted = shown != present && typed != present;
+        if conflicted {
+            has_conflict = true;
+        }
+        edited.insert(field, (typed.clone(), conflicted));
+
         // Every book has a title and a number, so emptying these means to have Calibre's again.
         let emptied = typed.is_empty() && matches!(field, "title" | "series_index");
         if emptied || typed == metadata::get(original, field) {
             changes.push((field, None));
             continue;
         }
-        if let Err(err) = metadata::set(&mut original.clone(), field, &typed) {
-            return (StatusCode::BAD_REQUEST, format!("Not saved: {err:#}")).into_response();
-        }
         changes.push((field, Some(typed)));
+    }
+
+    if has_conflict {
+        let known_series = snap.series.iter().map(|s| s.name.clone()).collect();
+        return render_edit_form(
+            &state,
+            book,
+            original,
+            known_series,
+            StatusCode::CONFLICT,
+            Some(&edited),
+        );
+    }
+
+    for &(field, ref value) in &changes {
+        if let Some(typed) = value {
+            if let Err(err) = metadata::set(&mut original.clone(), field, typed) {
+                return (StatusCode::BAD_REQUEST, format!("Not saved: {err:#}")).into_response();
+            }
+        }
     }
 
     let saved = state
@@ -119,10 +204,25 @@ pub async fn save(
 }
 
 /// Go back to Calibre's metadata.
-pub async fn discard(State(state): State<Arc<AppState>>, Path(book_id): Path<i64>) -> Response {
+pub async fn discard(
+    State(state): State<Arc<AppState>>,
+    Path(book_id): Path<i64>,
+    Query(query): Query<DiscardMetadataQuery>,
+) -> Response {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    if query.uuid.as_deref().is_some_and(|u| u != book.uuid) {
+        return (
+            StatusCode::CONFLICT,
+            "This is now a different book in the library. Reload the page.",
+        )
+            .into_response();
+    }
     let discarded = state
         .state
-        .delete_overrides(book_id)
+        .delete_overrides(book_id, &book.uuid)
         .and_then(|()| state.catalog.update_overrides());
     match discarded {
         Ok(()) => {
@@ -307,11 +407,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_edit_of_same_field_shows_the_form_again() {
+        let app = TestApp::new(&[]);
+        let device_a = opened_form(&app);
+        let device_b = opened_form(&app);
+
+        // Device A edits title and tags.
+        let saved_a = submit(&app, device_a, &[("title", "Title A"), ("tags", "Optics")]).await;
+        assert_eq!(saved_a.status, StatusCode::SEE_OTHER);
+
+        // Device B edits title (conflicts!) and rating (does not conflict), leaving tags untouched.
+        let conflict = submit(&app, device_b, &[("title", "Title B"), ("rating", "5")]).await;
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+        let html = conflict.text();
+        assert!(html.contains("changed somewhere else"));
+        assert!(html.contains("value=\"Title B\""), "keeps user's typed title");
+        assert!(html.contains("Changed elsewhere to:"));
+        assert!(html.contains("Title A"), "shows the other device's value");
+        assert!(html.contains("name=\"shown_title\" value=\"Title A\""));
+        assert!(html.contains("value=\"Optics\""), "shows untouched field's current value");
+        assert!(html.contains("name=\"shown_tags\" value=\"Optics\""));
+
+        // Nothing was overwritten yet.
+        let page = app.get("/books/1").await.text();
+        assert!(page.contains(">Title A<"));
+        assert!(!page.contains("5 of 5 stars"));
+
+        // Submitting again with updated `shown_*` values saves Device B's choice while preserving tags.
+        let refreshed = opened_form(&app);
+        let saved_b = submit(&app, refreshed, &[("title", "Title B"), ("rating", "5")]).await;
+        assert_eq!(saved_b.status, StatusCode::SEE_OTHER);
+        let page = app.get("/books/1").await.text();
+        assert!(page.contains(">Title B<"));
+        assert!(page.contains(">Optics<"));
+        assert!(page.contains("5 of 5 stars"));
+    }
+
+    #[tokio::test]
     async fn changes_belong_to_a_book_and_not_to_its_number() {
         let app = TestApp::new(&[]);
         edit(&app, &[("title", "My Title")]).await;
         in_calibre(&app, "UPDATE books SET uuid = 'other' WHERE id = 1");
         assert!(app.get("/books/1").await.text().contains(">Quantum Notes<"));
+
+        // Editing or discarding metadata on 'other' must not wipe 'uuid-1''s edits.
+        edit(&app, &[("title", "Other Title")]).await;
+        assert!(app.get("/books/1").await.text().contains(">Other Title<"));
+        app.htmx("DELETE", "/books/1/edit?uuid=other").await;
+
         in_calibre(&app, "UPDATE books SET uuid = 'uuid-1' WHERE id = 1");
         assert!(app.get("/books/1").await.text().contains(">My Title<"));
     }

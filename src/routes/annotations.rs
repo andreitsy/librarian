@@ -1,12 +1,14 @@
 use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use http_body_util::{BodyExt, Limited};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tracing::{error, info};
@@ -14,8 +16,12 @@ use tracing::{error, info};
 use crate::annotations::LastSave;
 use crate::calibre::Book;
 use crate::routes::AppState;
+use crate::temp_files::TempPath;
 
-const MAX_UPLOAD_BYTES: usize = 1 << 30;
+/// Room for the changes on top of the book itself. A save that sends the whole file (after a
+/// conflict, or once a conversion was dropped from the cache) is the book plus its changes, so very
+/// large books get a correspondingly larger limit.
+const MAX_UPLOAD_BYTES: u64 = 1 << 30;
 
 #[derive(Deserialize)]
 pub struct SaveQuery {
@@ -28,15 +34,46 @@ pub struct SaveQuery {
     /// Which version of the book's own file the PDF in the reader was made from.
     #[serde(default)]
     source: String,
+    /// The Calibre UUID of the book that the reader opened. Refused if the ID now means another book.
+    #[serde(default)]
+    uuid: Option<String>,
     /// A random name for the browser tab that sends this, and how many saves it has sent.
     tab: Option<String>,
     #[serde(default)]
     number: u32,
 }
 
+#[derive(Deserialize)]
+pub struct DiscardQuery {
+    /// The version of the annotated copy that the page was showing.
+    #[serde(default)]
+    v: Option<String>,
+    /// The UUID of the book that the page was showing.
+    #[serde(default)]
+    uuid: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct WriteBackQuery {
+    /// The version of the annotated copy that the page was showing.
+    #[serde(default)]
+    v: Option<String>,
+    /// The UUID of the book that the page was showing.
+    #[serde(default)]
+    uuid: Option<String>,
+    /// When the annotated copy does not start with all of the library's present PDF, save a backup
+    /// of the library's present PDF in `DATA_DIR/library-backups` before replacing it.
+    #[serde(default)]
+    keep_previous: bool,
+}
+
 enum SaveError {
     /// The PDF is no longer the version that the reader started from.
     Conflict,
+    /// This book ID now belongs to a different book in the library.
+    WrongBook,
+    /// The upload is larger than the book plus `MAX_UPLOAD_BYTES`.
+    TooLarge,
     Unusable(&'static str),
     Failed(anyhow::Error),
 }
@@ -61,7 +98,8 @@ pub async fn save(
     let Some(book) = snap.get_book(book_id) else {
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
     };
-    let mut body = Limited::new(body, MAX_UPLOAD_BYTES);
+    let limit = upload_limit(&state, book);
+    let mut body = Limited::new(body, limit);
     let saved = save_copy(&state, book, &query, &mut body).await;
     if saved.is_err() {
         // Browsers miss an answer that comes while they are still sending.
@@ -72,9 +110,14 @@ pub async fn save(
             info!(book_id, "saved annotations");
             current_version(&state, book).into_response()
         }
-        Err(SaveError::Conflict) => {
+        Err(SaveError::Conflict | SaveError::WrongBook) => {
             (StatusCode::CONFLICT, current_version(&state, book)).into_response()
         }
+        Err(SaveError::TooLarge) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the upload is larger than {}", crate::time_util::format_bytes(limit as u64)),
+        )
+            .into_response(),
         Err(SaveError::Unusable(reason)) => (StatusCode::BAD_REQUEST, reason).into_response(),
         Err(SaveError::Failed(err)) => {
             error!(book_id, error = %format!("{err:#}"), "cannot save annotations");
@@ -83,12 +126,23 @@ pub async fn save(
     }
 }
 
+fn upload_limit(state: &AppState, book: &Book) -> usize {
+    let book_size = state.readable_pdf(book).map_or(0, |pdf| pdf.size);
+    let limit = book_size.saturating_add(MAX_UPLOAD_BYTES);
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
+
 async fn save_copy(
     state: &AppState,
     book: &Book,
     query: &SaveQuery,
     body: &mut Limited<Body>,
 ) -> Result<(), SaveError> {
+    if query.uuid.as_deref() != Some(book.uuid.as_str()) {
+        return Err(SaveError::WrongBook);
+    }
+    let key = (book.id, book.uuid.clone());
+
     let current = |last: Option<&LastSave>| {
         let pdf = state.readable_pdf(book);
         let version = pdf.as_ref().map_or("", |pdf| &pdf.version);
@@ -107,7 +161,7 @@ async fn save_copy(
         }
     };
 
-    let base = current(state.annotations.lock().get(&book.id))?;
+    let base = current(state.annotations.lock().get(&key))?;
     if query.offset > base.as_ref().map_or(0, |pdf| pdf.size) {
         return Err(SaveError::Unusable("offset is beyond the end of the PDF"));
     }
@@ -125,12 +179,20 @@ async fn save_copy(
 
     let mut received = 0;
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| SaveError::Unusable("the upload was interrupted"))?;
+        let frame = frame.map_err(|err| {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                SaveError::TooLarge
+            } else {
+                SaveError::Unusable("the upload was interrupted")
+            }
+        })?;
         if let Ok(data) = frame.into_data() {
             received += data.len() as u64;
             file.write_all(&data).await?;
         }
     }
+    // Flush surfaces any error from the last background write before sync_all discards it.
+    file.flush().await?;
     file.sync_all().await?;
     let mut file = file.into_std().await;
     if received > 0 && !is_complete_pdf(&mut file)? {
@@ -139,7 +201,7 @@ async fn save_copy(
 
     // Check again, now that the upload has arrived: another tab may have saved in the meantime.
     let mut last_saves = state.annotations.lock();
-    let base = current(last_saves.get(&book.id))?;
+    let base = current(last_saves.get(&key))?;
     let source = match base {
         Some(base) if query.offset > 0 => base.source,
         _ => query.source.clone(),
@@ -151,22 +213,25 @@ async fn save_copy(
             .is_some_and(|pdf| pdf.size == query.offset && pdf.source == source);
     if is_original {
         state.annotations.remove(book)?;
+        last_saves.remove(&key);
     } else {
         state.annotations.replace(book, temp, &source)?;
     }
     if let (Some(tab), Some(pdf)) = (query.tab.clone(), state.readable_pdf(book)) {
-        let (number, version) = (query.number, pdf.version);
-        let save = LastSave {
-            tab,
-            number,
-            version,
-        };
-        last_saves.insert(book.id, save);
+        if !is_original {
+            let (number, version) = (query.number, pdf.version);
+            let save = LastSave {
+                tab,
+                number,
+                version,
+            };
+            last_saves.insert(key, save);
+        }
     }
     Ok(())
 }
 
-fn is_complete_pdf(file: &mut std::fs::File) -> std::io::Result<bool> {
+pub fn is_complete_pdf(file: &mut std::fs::File) -> std::io::Result<bool> {
     let len = file.metadata()?.len();
     for (start, marker) in [(0, "%PDF-"), (len.saturating_sub(1024), "%%EOF")] {
         let mut part = Vec::new();
@@ -180,14 +245,39 @@ fn is_complete_pdf(file: &mut std::fs::File) -> std::io::Result<bool> {
 }
 
 /// Discard the annotations. HTMX replaces the section of the page about them with the empty answer.
-pub async fn discard(State(state): State<Arc<AppState>>, Path(book_id): Path<i64>) -> Response {
+pub async fn discard(
+    State(state): State<Arc<AppState>>,
+    Path(book_id): Path<i64>,
+    Query(query): Query<DiscardQuery>,
+) -> Response {
     let snap = state.catalog.snapshot();
     let Some(book) = snap.get_book(book_id) else {
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
     };
-    let _guard = state.annotations.lock();
+    if query.uuid.as_deref().is_some_and(|u| u != book.uuid) {
+        return (
+            StatusCode::CONFLICT,
+            "This is now a different book in the library. Reload the page.",
+        )
+            .into_response();
+    }
+    let mut last_saves = state.annotations.lock();
+    let Some(copy) = state.annotations.copy_of(book) else {
+        // Already discarded elsewhere.
+        return StatusCode::OK.into_response();
+    };
+    if query.v.as_deref() != Some(copy.version.as_str()) {
+        return (
+            StatusCode::CONFLICT,
+            "The annotations were changed somewhere else. Reload the page to see the current version.",
+        )
+            .into_response();
+    }
     match state.annotations.remove(book) {
-        Ok(()) => StatusCode::OK.into_response(),
+        Ok(()) => {
+            last_saves.remove(&(book.id, book.uuid.clone()));
+            StatusCode::OK.into_response()
+        }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
@@ -201,18 +291,217 @@ pub async fn version(State(state): State<Arc<AppState>>, Path(book_id): Path<i64
     }
 }
 
+/// Whether `book` has a native PDF in the library and `copy` starts with every byte of it.
+pub fn copy_starts_with_library_pdf(state: &AppState, book: &Book) -> Option<bool> {
+    let format = book.preferred_readable_format()?;
+    if format.format != "PDF" {
+        return None;
+    }
+    let target = book.resolve_format_path(&state.config.calibre_dir, format)?;
+    let copy = state.annotations.copy_of(book)?;
+    starts_with_file(&copy.path, &target).ok()
+}
+
+/// Whether `copy` begins with every byte of `original`, so that replacing the original loses nothing.
+fn starts_with_file(copy: &std::path::Path, original: &std::path::Path) -> std::io::Result<bool> {
+    let mut copy = std::fs::File::open(copy)?;
+    let mut original = std::fs::File::open(original)?;
+    if copy.metadata()?.len() < original.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = original.read(&mut a)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        copy.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn file_stamp(path: &std::path::Path) -> std::io::Result<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.modified()?, meta.len()))
+}
+
+/// Write the annotated copy over the book's PDF in the library. Only on request, only when enabled.
+///
+/// If the copy starts with every byte of the library's present PDF, replacing it loses nothing.
+/// Otherwise (for example, another device wrote back different annotations, or the book was
+/// replaced with a new edition), a plain request is refused with `409`; when `keep_previous=true`,
+/// Librarian first saves a synced backup of the library's present PDF in `DATA_DIR/library-backups`.
+pub async fn write_back(
+    State(state): State<Arc<AppState>>,
+    Path(book_id): Path<i64>,
+    Query(query): Query<WriteBackQuery>,
+) -> Response {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    if !state.config.annotation_write_back {
+        return (
+            StatusCode::FORBIDDEN,
+            "Writing into the library is turned off (ANNOTATION_WRITE_BACK).",
+        )
+            .into_response();
+    }
+    if query.uuid.as_deref() != Some(book.uuid.as_str()) {
+        return (
+            StatusCode::CONFLICT,
+            "This is now a different book in the library. Reload the page.",
+        )
+            .into_response();
+    }
+    let Some(format) = book.preferred_readable_format() else {
+        return (StatusCode::CONFLICT, "This book has no readable format.").into_response();
+    };
+    if format.format != "PDF" {
+        return (
+            StatusCode::CONFLICT,
+            "Only books whose own file is a PDF can get their annotations written back.",
+        )
+            .into_response();
+    }
+    let Some(target) = book.resolve_format_path(&state.config.calibre_dir, format) else {
+        return (StatusCode::CONFLICT, "The book's PDF is missing in the library.").into_response();
+    };
+
+    let book_owned = book.clone();
+    let state_owned = Arc::clone(&state);
+    let written = tokio::task::spawn_blocking(move || -> anyhow::Result<WriteBackStatus> {
+        let mut last_saves = state_owned.annotations.lock();
+        let Some(copy) = state_owned.annotations.copy_of(&book_owned) else {
+            return Ok(WriteBackStatus::NoCopy);
+        };
+        if query.v.as_deref() != Some(copy.version.as_str()) {
+            return Ok(WriteBackStatus::StaleVersion);
+        }
+        let outcome = replace_in_library(
+            &state_owned,
+            &book_owned,
+            &copy.path,
+            &target,
+            query.keep_previous,
+        )?;
+        match outcome {
+            WriteBackOutcome::Written { backup } => {
+                if let Err(err) = state_owned.annotations.remove(&book_owned) {
+                    error!(book_id, error = %format!("{err:#}"), "wrote back, but cannot remove the copy");
+                }
+                last_saves.remove(&(book_owned.id, book_owned.uuid.clone()));
+                info!(
+                    book_id,
+                    path = %target.display(),
+                    backup = backup.as_deref().unwrap_or("none"),
+                    "wrote annotations into the library"
+                );
+                Ok(WriteBackStatus::Written)
+            }
+            WriteBackOutcome::Changed => Ok(WriteBackStatus::Changed),
+        }
+    })
+    .await;
+
+    match written {
+        Ok(Ok(WriteBackStatus::Written)) => [("HX-Refresh", "true")].into_response(),
+        Ok(Ok(WriteBackStatus::NoCopy)) => (
+            StatusCode::CONFLICT,
+            "There are no annotations to write back any more.",
+        )
+            .into_response(),
+        Ok(Ok(WriteBackStatus::StaleVersion)) => (
+            StatusCode::CONFLICT,
+            "The annotations were changed somewhere else. Reload the page to see the current version.",
+        )
+            .into_response(),
+        Ok(Ok(WriteBackStatus::Changed)) => (
+            StatusCode::CONFLICT,
+            "The library's PDF has changed and is not contained in this annotated copy. Reload \
+             the page to review before replacing it.",
+        )
+            .into_response(),
+        Ok(Err(err)) => {
+            error!(book_id, error = %format!("{err:#}"), "cannot write annotations into the library");
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("Not written: {err:#}")).into_response()
+        }
+        Err(err) => {
+            error!(book_id, error = %err, "write-back task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Write-back failed").into_response()
+        }
+    }
+}
+
+enum WriteBackStatus {
+    Written,
+    NoCopy,
+    StaleVersion,
+    Changed,
+}
+
+enum WriteBackOutcome {
+    Written { backup: Option<String> },
+    Changed,
+}
+
+/// Replace `target` with `copy` through a temporary file next to it.
+fn replace_in_library(
+    state: &AppState,
+    book: &Book,
+    copy: &std::path::Path,
+    target: &std::path::Path,
+    keep_previous: bool,
+) -> anyhow::Result<WriteBackOutcome> {
+    let before_stamp = file_stamp(target)?;
+    let lossless = starts_with_file(copy, target)?;
+    if !lossless && !keep_previous {
+        return Ok(WriteBackOutcome::Changed);
+    }
+
+    let backup = if lossless {
+        None
+    } else {
+        Some(
+            state
+                .annotations
+                .save_backup(book, target)
+                .context("cannot save a backup of the library's present PDF")?,
+        )
+    };
+
+    let dir: PathBuf = target.parent().context("the book has no folder")?.to_path_buf();
+    let temp = TempPath::new_in(&dir).context("cannot write into the library folder")?;
+    std::fs::copy(copy, &*temp).context("cannot copy the annotated PDF into the library")?;
+    std::fs::File::open(&*temp)?.sync_all()?;
+
+    // Check once more right before the swap: a sync client or another device may have replaced the
+    // library file while we were copying.
+    let after_stamp = file_stamp(target)?;
+    if after_stamp != before_stamp && !starts_with_file(copy, target)? {
+        return Ok(WriteBackOutcome::Changed);
+    }
+    std::fs::rename(&*temp, target).context("cannot replace the library's PDF")?;
+    std::fs::File::open(&dir)?.sync_all()?;
+    Ok(WriteBackOutcome::Written { backup })
+}
+
 fn current_version(state: &AppState, book: &Book) -> Json<serde_json::Value> {
     Json(match state.readable_pdf(book) {
         Some(pdf) => serde_json::json!({
             "version": pdf.version,
             "annotated": pdf.annotated,
             "source": pdf.source,
+            "uuid": book.uuid,
         }),
         // It has to be converted again.
         None => serde_json::json!({
             "version": "",
             "annotated": false,
             "source": state.annotations.source_of(book),
+            "uuid": book.uuid,
         }),
     })
 }
@@ -225,6 +514,7 @@ mod tests {
     use axum::body::{Body, Bytes};
     use axum::http::{Request, StatusCode};
     use http_body_util::{BodyExt, Full};
+    use rusqlite::Connection;
 
     use crate::test_support::{names_in, TestApp, SAMPLE_PDF};
 
@@ -245,6 +535,17 @@ mod tests {
     fn write_original(app: &TestApp, content: &[u8]) {
         let path = "library/Jane Doe/Quantum Notes (1)/notes.pdf";
         std::fs::write(app.dir.join(path), content).unwrap();
+    }
+
+    async fn discard_url(app: &TestApp, book: i64) -> String {
+        let page = app.get(&format!("/books/{book}")).await.text();
+        let url = page
+            .split("hx-delete=\"")
+            .skip(1)
+            .map(|s| s.split('"').next().unwrap())
+            .find(|url| url.contains("annotated.pdf"))
+            .unwrap();
+        url.replace("&amp;", "&")
     }
 
     #[tokio::test]
@@ -270,10 +571,53 @@ mod tests {
             .starts_with("attachment; filename=\"Quantum Notes _annotated_.pdf\""));
 
         assert!(!says_replaced(&app, 1).await);
-        let discarded = app.htmx("DELETE", "/api/books/1/annotated.pdf").await;
+        let url = discard_url(&app, 1).await;
+        let discarded = app.htmx("DELETE", &url).await;
         assert_eq!(discarded.status, StatusCode::OK);
         assert_eq!(pdf(&app, 1).await, SAMPLE_PDF);
         assert!(!app.get("/books/1").await.text().contains("Annotations"));
+    }
+
+    #[tokio::test]
+    async fn discard_on_an_outdated_page_does_not_discard_newer_annotations() {
+        let app = TestApp::new(&[]);
+        let mut reader = app.open(1).await;
+        reader.save(b"%%EOF first").await;
+        let stale_discard = discard_url(&app, 1).await;
+
+        // Another device saves newer annotations.
+        assert_eq!(reader.save(NOTE).await.status, StatusCode::OK);
+        let refused = app.htmx("DELETE", &stale_discard).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert_eq!(pdf(&app, 1).await, [SAMPLE_PDF, NOTE].concat());
+
+        // Missing version is also refused while a copy exists.
+        let missing = app.htmx("DELETE", "/api/books/1/annotated.pdf").await;
+        assert_eq!(missing.status, StatusCode::CONFLICT);
+
+        // Reloading gets the current version and succeeds.
+        let fresh_discard = discard_url(&app, 1).await;
+        assert_eq!(
+            app.htmx("DELETE", &fresh_discard).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(pdf(&app, 1).await, SAMPLE_PDF);
+    }
+
+    #[tokio::test]
+    async fn save_is_refused_if_book_id_now_means_another_book() {
+        let app = TestApp::new(&[]);
+        let mut reader = app.open(1).await;
+        Connection::open(app.dir.join("library/metadata.db"))
+            .unwrap()
+            .execute("UPDATE books SET uuid = 'uuid-other' WHERE id = 1", [])
+            .unwrap();
+        app.state.catalog.reload();
+
+        let refused = reader.save(NOTE).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert_eq!(refused.json()["uuid"], "uuid-other");
+        assert_eq!(names_in(&app.dir.join("data/annotated")), [""; 0]);
     }
 
     #[tokio::test]
@@ -314,7 +658,8 @@ mod tests {
 
         // Once someone else has changed the book, this tab is outdated like any other.
         tab.saves_sent = 2;
-        app.htmx("DELETE", "/api/books/1/annotated.pdf").await;
+        let url = discard_url(&app, 1).await;
+        app.htmx("DELETE", &url).await;
         assert_eq!(other.save(LATE).await.status, StatusCode::OK);
         let outdated = tab.save(b"%%EOF third").await;
         assert_eq!(outdated.status, StatusCode::CONFLICT);
@@ -329,7 +674,7 @@ mod tests {
             reading.store(true, Ordering::Relaxed);
             part
         });
-        let req = Request::put("/api/books/1/annotated.pdf?base=outdated");
+        let req = Request::put("/api/books/1/annotated.pdf?base=outdated&uuid=uuid-1");
         let refused = app.send(req.body(Body::new(body)).unwrap()).await;
         assert_eq!(refused.status, StatusCode::CONFLICT);
         assert!(read.load(Ordering::Relaxed));
@@ -478,5 +823,137 @@ mod tests {
         write_original(&app, b"%PDF-1.7 a second edition of these notes\n%%EOF\n");
         assert_eq!(part(&original).await.0, StatusCode::GONE);
         assert_eq!(part(&reader.version).await, sent);
+    }
+
+    async fn write_back_url(app: &TestApp, book: i64) -> Option<String> {
+        let page = app.get(&format!("/books/{book}")).await.text();
+        page.split("hx-post=\"")
+            .skip(1)
+            .map(|s| s.split('"').next().unwrap())
+            .find(|url| url.contains("write-back"))
+            .map(|url| url.replace("&amp;", "&"))
+    }
+
+    #[tokio::test]
+    async fn write_back_is_off_by_default() {
+        let app = TestApp::new(&[]);
+        let mut reader = app.open(1).await;
+        reader.save(NOTE).await;
+
+        assert!(write_back_url(&app, 1).await.is_none());
+        let url = format!(
+            "/api/books/1/annotated.pdf/write-back?v={}&uuid=uuid-1",
+            reader.version
+        );
+        let res = app.htmx("POST", &url).await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN);
+        assert_eq!(app.get("/books/1/download/PDF").await.body, SAMPLE_PDF);
+    }
+
+    #[tokio::test]
+    async fn write_back_replaces_library_pdf_when_copy_starts_with_it() {
+        let app = TestApp::new(&[("ANNOTATION_WRITE_BACK", "true")]);
+        let mut reader = app.open(1).await;
+        reader.save(NOTE).await;
+
+        let url = write_back_url(&app, 1).await.unwrap();
+        assert!(!url.contains("keep_previous"));
+
+        // Stale version is refused.
+        let stale = "/api/books/1/annotated.pdf/write-back?v=old&uuid=uuid-1";
+        assert_eq!(app.htmx("POST", stale).await.status, StatusCode::CONFLICT);
+
+        // Wrong UUID is refused.
+        let wrong_uuid = format!(
+            "/api/books/1/annotated.pdf/write-back?v={}&uuid=other",
+            reader.version
+        );
+        assert_eq!(
+            app.htmx("POST", &wrong_uuid).await.status,
+            StatusCode::CONFLICT
+        );
+
+        let written = app.htmx("POST", &url).await;
+        assert_eq!(written.status, StatusCode::OK);
+        assert_eq!(written.header("hx-refresh"), Some("true"));
+
+        let expected = [SAMPLE_PDF, NOTE].concat();
+        assert_eq!(app.get("/books/1/download/PDF").await.body, expected);
+        assert_eq!(pdf(&app, 1).await, expected);
+        assert_eq!(names_in(&app.dir.join("data/annotated")), [""; 0]);
+        assert_eq!(names_in(&app.dir.join("data/library-backups")), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn write_back_never_destroys_another_devices_annotations() {
+        let app = TestApp::new(&[("ANNOTATION_WRITE_BACK", "true")]);
+        let mut device_a = app.open(1).await;
+        let mut device_b = app.open(1).await;
+
+        // Device A annotates and writes back to the library.
+        device_a.save(NOTE).await;
+        let url_a = write_back_url(&app, 1).await.unwrap();
+        assert_eq!(app.htmx("POST", &url_a).await.status, StatusCode::OK);
+        let after_a = [SAMPLE_PDF, NOTE].concat();
+        assert_eq!(app.get("/books/1/download/PDF").await.body, after_a);
+
+        // Device B had the original open, tries to save -> 409 conflict, then chooses "Keep mine".
+        let conflict = device_b.save(LATE).await;
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+        device_b.version = conflict.json()["version"].as_str().unwrap().to_owned();
+        assert_eq!(device_b.save_all(LATE).await.status, StatusCode::OK);
+
+        // Plain write-back MUST be refused because Device B's copy doesn't start with Device A's PDF.
+        let plain_url = format!(
+            "/api/books/1/annotated.pdf/write-back?v={}&uuid=uuid-1",
+            device_b.version
+        );
+        assert_eq!(
+            app.htmx("POST", &plain_url).await.status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            app.get("/books/1/download/PDF").await.body,
+            after_a,
+            "Device A's annotations in the library are untouched"
+        );
+
+        // The detail page offers "Write Back & Keep Previous PDF" (with keep_previous=true).
+        let backup_url = write_back_url(&app, 1).await.unwrap();
+        assert!(backup_url.contains("keep_previous=true"));
+        let res = app.htmx("POST", &backup_url).await;
+        assert_eq!(res.status, StatusCode::OK);
+
+        // Library now has Device B's PDF, AND Device A's PDF is preserved and downloadable.
+        assert_eq!(
+            app.get("/books/1/download/PDF").await.body,
+            [SAMPLE_PDF, LATE].concat()
+        );
+        let backups = names_in(&app.dir.join("data/library-backups"));
+        assert_eq!(backups.len(), 1);
+        let download = app.get(&format!("/books/1/backups/{}", backups[0])).await;
+        assert_eq!(download.status, StatusCode::OK);
+        assert_eq!(download.body, after_a, "Device A's PDF was preserved");
+
+        // Detail page links to the preserved previous PDF.
+        let detail = app.get("/books/1").await.text();
+        assert!(detail.contains("Previous Library PDFs"));
+        assert!(detail.contains(&format!("/books/1/backups/{}", backups[0])));
+    }
+
+    #[tokio::test]
+    async fn write_back_is_refused_for_non_pdf_books() {
+        let app = TestApp::new(&[("ANNOTATION_WRITE_BACK", "true")]);
+        app.get("/read/2").await;
+        app.wait_until_converted(2).await;
+        let mut reader = app.open(2).await;
+        reader.save(NOTE).await;
+
+        assert!(write_back_url(&app, 2).await.is_none());
+        let url = format!(
+            "/api/books/2/annotated.pdf/write-back?v={}&uuid=uuid-2",
+            reader.version
+        );
+        assert_eq!(app.htmx("POST", &url).await.status, StatusCode::CONFLICT);
     }
 }

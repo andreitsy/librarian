@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use askama::Template;
-use axum::extract::{Form, Path, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,7 +15,7 @@ use crate::markdown;
 use crate::routes::files::{content_disposition, sanitize_filename};
 use crate::routes::pages::render_template;
 use crate::routes::AppState;
-use crate::state::{Bookmark, Note};
+use crate::state::{Bookmark, DeleteNoteResult, Note};
 
 impl Note {
     pub fn html(&self) -> String {
@@ -31,19 +31,21 @@ impl Note {
 
 #[derive(Template)]
 #[template(
-    source = r#"{% import "macros.html" as ui %}{% call ui::note(base_path, book_id, note) %}"#,
+    source = r#"{% import "macros.html" as ui %}{% call ui::note(base_path, book_id, book_uuid, note) %}"#,
     ext = "html"
 )]
 struct NoteItem<'a> {
     base_path: &'a str,
     book_id: i64,
+    book_uuid: &'a str,
     note: &'a Note,
 }
 
-fn show(state: &AppState, book_id: i64, note: &Note) -> Response {
+fn show(state: &AppState, book_id: i64, book_uuid: &str, note: &Note) -> Response {
     render_template(NoteItem {
         base_path: &state.config.base_path,
         book_id,
+        book_uuid,
         note,
     })
 }
@@ -54,9 +56,22 @@ pub struct NoteForm {
     /// Empty for a note on the whole book.
     #[serde(default)]
     page: String,
-    /// When the note that is being changed was last changed, as far as the page knows.
+    /// The version of the note that is being changed, as far as the page knows.
     #[serde(default)]
     seen: String,
+    /// The UUID of the book that the form was rendered for.
+    #[serde(default)]
+    book_uuid: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteNoteQuery {
+    /// The version of the note that the page was showing.
+    #[serde(default)]
+    seen: String,
+    /// The UUID of the book that the page was showing.
+    #[serde(default)]
+    uuid: Option<String>,
 }
 
 impl NoteForm {
@@ -82,15 +97,23 @@ pub async fn add(
     Path(book_id): Path<i64>,
     Form(form): Form<NoteForm>,
 ) -> Response {
-    if state.catalog.snapshot().get_book(book_id).is_none() {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    if form.book_uuid.as_deref().is_some_and(|u| u != book.uuid) {
+        return (
+            StatusCode::CONFLICT,
+            "This is now a different book in the library. Copy your text, then reload the page.",
+        )
+            .into_response();
     }
     let (page, body) = match form.page_and_body() {
         Ok(note) => note,
         Err(reason) => return reason.into_response(),
     };
-    match state.state.add_note(book_id, page, body) {
-        Ok(note) => show(&state, book_id, &note),
+    match state.state.add_note(book_id, &book.uuid, page, body) {
+        Ok(note) => show(&state, book_id, &book.uuid, &note),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
@@ -100,15 +123,26 @@ pub async fn update(
     Path((book_id, note_id)): Path<(i64, i64)>,
     Form(form): Form<NoteForm>,
 ) -> Response {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    if form.book_uuid.as_deref().is_some_and(|u| u != book.uuid) {
+        return (
+            StatusCode::CONFLICT,
+            "This is now a different book in the library. Copy your text, then reload the page.",
+        )
+            .into_response();
+    }
     let (page, body) = match form.page_and_body() {
         Ok(note) => note,
         Err(reason) => return reason.into_response(),
     };
     match state
         .state
-        .update_note(book_id, note_id, &form.seen, page, body)
+        .update_note(book_id, &book.uuid, note_id, &form.seen, page, body)
     {
-        Ok(Some(note)) => show(&state, book_id, &note),
+        Ok(Some(note)) => show(&state, book_id, &book.uuid, &note),
         Ok(None) => (
             StatusCode::CONFLICT,
             "It was changed or deleted somewhere else. Copy your text, then reload the page.",
@@ -121,10 +155,30 @@ pub async fn update(
 pub async fn delete(
     State(state): State<Arc<AppState>>,
     Path((book_id, note_id)): Path<(i64, i64)>,
+    Query(query): Query<DeleteNoteQuery>,
 ) -> Response {
-    match state.state.delete_note(book_id, note_id) {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    if query.uuid.as_deref().is_some_and(|u| u != book.uuid) {
+        return (
+            StatusCode::CONFLICT,
+            "This is now a different book in the library. Reload the page.",
+        )
+            .into_response();
+    }
+    match state
+        .state
+        .delete_note(book_id, &book.uuid, note_id, &query.seen)
+    {
         // Someone else having deleted it already is fine, too.
-        Ok(_) => StatusCode::OK.into_response(),
+        Ok(DeleteNoteResult::Deleted | DeleteNoteResult::NotFound) => StatusCode::OK.into_response(),
+        Ok(DeleteNoteResult::Conflict) => (
+            StatusCode::CONFLICT,
+            "It was changed somewhere else. Reload the page to see the new text.",
+        )
+            .into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
@@ -135,8 +189,8 @@ pub async fn export(State(state): State<Arc<AppState>>, Path(book_id): Path<i64>
     let Some(book) = snap.get_book(book_id) else {
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
     };
-    let notes = state.state.list_notes(book_id);
-    let bookmarks = state.state.list_bookmarks(book_id);
+    let notes = state.state.list_notes(book_id, &book.uuid);
+    let bookmarks = state.state.list_bookmarks(book_id, &book.uuid);
     match notes.and_then(|notes| Ok(as_markdown(book, &notes, &bookmarks?))) {
         Ok(markdown) => {
             let name = format!("{} (notes).md", sanitize_filename(&book.title, book_id));
@@ -222,6 +276,7 @@ fn obsidian_tag(tag: &str) -> String {
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
+    use rusqlite::Connection;
 
     use crate::test_support::TestApp;
 
@@ -231,13 +286,19 @@ mod tests {
         value.split('"').next().unwrap().replace(':', "%3A")
     }
 
+    fn delete_url(note: &str) -> String {
+        let value = note.split("hx-delete=\"").nth(1).unwrap();
+        value.split('"').next().unwrap().replace("&amp;", "&")
+    }
+
     #[tokio::test]
     async fn notes_can_be_added_changed_and_deleted() {
         let app = TestApp::new(&[]);
         let about_book = "body=Read+**this**%0D%0A&page=";
         let about_book = app.send_form("POST", "/books/1/notes", about_book).await;
         assert!(about_book.text().contains("Whole book"));
-        app.send_form("POST", "/books/1/notes", "body=A+proof&page=12")
+        let proof = app
+            .send_form("POST", "/books/1/notes", "body=A+proof&page=12")
             .await;
         for page in ["/books/1", "/read/1"] {
             let html = app.get(page).await.text();
@@ -249,21 +310,72 @@ mod tests {
         let change = format!("body=Changed&page=7&seen={}", seen(&about_book.text()));
         let changed = app.send_form("PUT", "/books/1/notes/1", &change).await;
         assert!(changed.text().contains("Page 7"));
-        app.htmx("DELETE", "/books/1/notes/2").await;
+        let del = app.htmx("DELETE", &delete_url(&proof.text())).await;
+        assert_eq!(del.status, StatusCode::OK);
         let page = app.get("/books/1").await.text();
         assert!(page.contains("Changed") && !page.contains("<strong>this</strong>"));
         assert!(!page.contains("A proof"));
     }
 
     #[tokio::test]
-    async fn a_note_changed_somewhere_else_is_not_overwritten() {
+    async fn a_note_changed_somewhere_else_is_not_overwritten_or_deleted() {
         let app = TestApp::new(&[]);
-        app.send_form("POST", "/books/1/notes", "body=Long+text")
+        let added = app
+            .send_form("POST", "/books/1/notes", "body=Long+text")
             .await;
+        let first_seen = seen(&added.text());
+        let stale_delete = delete_url(&added.text());
+
         let outdated = "body=Short&seen=2001-01-01T00%3A00%3A00Z";
         let res = app.send_form("PUT", "/books/1/notes/1", outdated).await;
         assert_eq!(res.status, StatusCode::CONFLICT);
         assert!(app.get("/books/1").await.text().contains("Long text"));
+
+        // Edit the note on another device (even within the same second).
+        let edited = app
+            .send_form(
+                "PUT",
+                "/books/1/notes/1",
+                &format!("body=Longer+text+added&seen={first_seen}"),
+            )
+            .await;
+        assert_eq!(edited.status, StatusCode::OK);
+
+        // Deleting from the stale page is refused with 409 and keeps the newer text.
+        let refused = app.htmx("DELETE", &stale_delete).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(app.get("/books/1").await.text().contains("Longer text added"));
+
+        // Deleting with the current seen succeeds, and deleting again (already gone) is OK.
+        let fresh_delete = delete_url(&edited.text());
+        assert_eq!(
+            app.htmx("DELETE", &fresh_delete).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.htmx("DELETE", &stale_delete).await.status,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn notes_belong_to_a_books_uuid() {
+        let app = TestApp::new(&[]);
+        app.send_form("POST", "/books/1/notes", "body=Secret+for+uuid1")
+            .await;
+        assert!(app.get("/books/1").await.text().contains("Secret for uuid1"));
+
+        Connection::open(app.dir.join("library/metadata.db"))
+            .unwrap()
+            .execute("UPDATE books SET uuid = 'other-uuid' WHERE id = 1", [])
+            .unwrap();
+        app.state.catalog.reload();
+
+        assert!(!app.get("/books/1").await.text().contains("Secret for uuid1"));
+        let wrong_book = app
+            .send_form("POST", "/books/1/notes", "body=Oops&book_uuid=uuid-1")
+            .await;
+        assert_eq!(wrong_book.status, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

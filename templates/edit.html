@@ -11,25 +11,38 @@
     <h1>Edit Metadata</h1>
     <p class="muted">Your changes are kept in Librarian. The Calibre library is not modified.</p>
 
-    <form class="edit-form" method="post" action="{{ base_path }}/books/{{ id }}/edit">
+    {% if conflict %}
+    <p class="note-warning" role="alert">Some fields were changed somewhere else while you were editing. Review the current values below, then save again to keep yours.</p>
+    {% endif %}
+
+    <form class="edit-form" method="post" action="{{ base_path }}/books/{{ id }}/edit" autocomplete="off">
+        <input type="hidden" name="book_uuid" value="{{ book_uuid }}" autocomplete="off">
         {% for field in fields %}
         <div class="edit-field">
             <label for="{{ field.name }}">{{ field.label }}{% if !field.hint.is_empty() %} <span class="muted">({{ field.hint }})</span>{% endif %}</label>
             {% if field.name == "description" %}
-            <textarea id="description" name="description" rows="12">{{ field.value }}</textarea>
+            <textarea id="description" name="description" rows="12" autocomplete="off">{{ field.value }}</textarea>
             {% else if field.name == "rating" %}
-            <select id="rating" name="rating">
+            <select id="rating" name="rating" autocomplete="off">
                 <option value="">Not rated</option>
                 {% for stars in 1..=5 %}
                 <option value="{{ stars }}"{% if field.value == stars.to_string() %} selected{% endif %}>{{ stars }} ★</option>
                 {% endfor %}
             </select>
             {% else if field.name == "series_index" %}
-            <input type="number" step="any" id="series_index" name="series_index" value="{{ field.value }}">
+            <input type="number" step="any" id="series_index" name="series_index" value="{{ field.value }}" autocomplete="off">
             {% else %}
-            <input type="text" id="{{ field.name }}" name="{{ field.name }}" value="{{ field.value }}"{% if field.name == "series" %} list="known-series"{% endif %}>
+            <input type="text" id="{{ field.name }}" name="{{ field.name }}" value="{{ field.value }}" autocomplete="off"{% if field.name == "series" %} list="known-series"{% endif %}>
             {% endif %}
-            <input type="hidden" name="shown_{{ field.name }}" value="{{ field.value }}">
+            <input type="hidden" name="shown_{{ field.name }}" value="{{ field.shown }}" autocomplete="off">
+            {% match field.conflict_current %}
+            {% when Some with (current) %}
+            <div class="edit-original edit-conflict">
+                <span class="muted">Changed elsewhere to:</span>
+                <span class="edit-original-value">{% if current.is_empty() %}nothing{% else %}{{ current }}{% endif %}</span>
+                <button type="button" class="btn btn-ghost btn-xs" data-field="{{ field.name }}" data-value="{{ current }}">Use This</button>
+            </div>
+            {% when None %}{% endmatch %}
             {% match field.in_calibre %}
             {% when Some with (value) %}
             <div class="edit-original">
@@ -52,7 +65,7 @@
     {% if changed %}
     <button type="button"
             class="btn btn-ghost btn-sm"
-            hx-delete="{{ base_path }}/books/{{ id }}/edit"
+            hx-delete="{{ base_path }}/books/{{ id }}/edit?uuid={{ book_uuid_encoded }}"
             hx-confirm="Discard all your changes to this book's metadata, and use Calibre's again?">Discard All Changes</button>
     {% endif %}
 </section>
@@ -61,6 +74,9 @@
         button.addEventListener("click", function () {
             document.getElementById(button.dataset.field).value = button.dataset.value;
         });
+    });
+    document.addEventListener("htmx:responseError", function (event) {
+        alert(event.detail.xhr.responseText || "The request could not be completed.");
     });
 </script>
 {% endblock %}

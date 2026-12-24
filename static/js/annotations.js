@@ -13,7 +13,11 @@
     const RETRY_AFTER_MS = 15000;
     const MAX_PAUSE_MS = 60000;
     const ASK_AGAIN_AFTER_MS = 5000;
+    // Browsers cap a single Uint8Array (which PDF.js builds in saveDocument()) at ~2 GiB.
+    const BROWSER_SAVE_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
     const bookApi = `${shell.dataset.basePath}/api/books/${shell.dataset.bookId}`;
+    const bookUuid = shell.dataset.bookUuid || "";
+    const largePdfNotice = document.getElementById("large-pdf-notice");
     const tab = String(Math.random()); // so that the server knows this tab's own saves
 
     let app = null; // the PDF.js viewer
@@ -31,6 +35,8 @@
     let nextSaveAt = 0;
     let failure = "";
     let otherVersion = null; // set while the user has to decide between two versions
+    let wrongBook = false; // set if the Calibre ID now belongs to a different book
+    let tooLarge = Number(shell.dataset.pdfSize || "0") >= BROWSER_SAVE_LIMIT_BYTES;
     let incomplete = false; // whether the rest of the book can't be loaded any more
     let askForVersionAt = Infinity; // when to check whether the server has a newer version
 
@@ -106,7 +112,7 @@
 
     async function save() {
         while (saving) await saving;
-        if (!isBookOpen() || changes() === savedChanges) {
+        if (!isBookOpen() || tooLarge || changes() === savedChanges) {
             render();
             return;
         }
@@ -117,7 +123,11 @@
             .catch((error) => {
                 failure = error.message;
                 savedChanges = null; // unknown: perhaps only the answer was lost
-                nextSaveAt = Date.now() + RETRY_AFTER_MS;
+                if (error instanceof RangeError || error.tooLarge) {
+                    tooLarge = true;
+                } else {
+                    nextSaveAt = Date.now() + RETRY_AFTER_MS;
+                }
             })
             .finally(() => {
                 saving = null;
@@ -140,6 +150,7 @@
             base: version,
             offset,
             source: shell.dataset.pdfSource,
+            uuid: bookUuid,
             tab,
             number: ++savesSent,
         });
@@ -151,6 +162,12 @@
 
         if (response.status === 409) {
             const current = await response.json();
+            if (current.uuid !== undefined && current.uuid !== bookUuid) {
+                wrongBook = true;
+                keepButton.hidden = true;
+                document.getElementById("conflict-wrong-book").hidden = false;
+                return;
+            }
             const replaced = current.source && current.source !== shell.dataset.pdfSource;
             if (annotated || current.annotated || replaced) {
                 otherVersion = current.version;
@@ -161,6 +178,11 @@
             needsWholeFile = true;
             await upload();
             return;
+        }
+        if (response.status === 413) {
+            const err = new Error(await response.text());
+            err.tooLarge = true;
+            throw err;
         }
         if (!response.ok) throw new Error(await response.text());
 
@@ -176,17 +198,21 @@
 
     function render() {
         const unsaved = hasUnsavedChanges();
-        const stuck = otherVersion !== null || incomplete;
-        conflict.hidden = otherVersion === null && !(incomplete && unsaved);
+        const stuck = otherVersion !== null || incomplete || wrongBook || tooLarge;
+        if (largePdfNotice) largePdfNotice.hidden = !tooLarge;
+        conflict.hidden = otherVersion === null && !wrongBook && !(incomplete && unsaved);
         button.hidden = !unsaved && !saving && !annotated;
         button.disabled = !unsaved || saving !== null || stuck;
-        button.classList.toggle("btn-primary", unsaved);
+        button.classList.toggle("btn-primary", unsaved && !tooLarge);
         if (saving) button.textContent = "Saving…";
+        else if (tooLarge && unsaved) button.textContent = "Too large to save";
         else if (unsaved) button.textContent = failure ? "Not saved, try again" : "Save";
         else button.textContent = "Saved ✓";
-        button.title = failure
-            ? `Could not save: ${failure}`
-            : "Annotations are saved in Librarian's copy of this book. The original stays as it is.";
+        button.title = tooLarge
+            ? "This PDF is too large for saving annotations in the browser."
+            : failure
+              ? `Could not save: ${failure}`
+              : "Annotations are saved in Librarian's copy of this book. The original stays as it is.";
     }
 
     setInterval(() => {
@@ -196,7 +222,7 @@
         const settled = current === seenChanges;
         seenChanges = current;
         const due = settled && current !== savedChanges && Date.now() >= nextSaveAt;
-        if (due && otherVersion === null && !incomplete) save();
+        if (due && otherVersion === null && !incomplete && !wrongBook && !tooLarge) save();
         else render();
     }, CHECK_EVERY_MS);
 
@@ -235,7 +261,11 @@
         // A phone that wakes up isn't connected at once.
         if (!current) askForVersionAt = Date.now() + ASK_AGAIN_AFTER_MS;
         // Without a version, the book has to be converted again. That can wait if it is all here.
-        else if (current.version !== version && (current.version || incomplete) && canReload()) reload();
+        else if (
+            ((current.uuid !== undefined && current.uuid !== bookUuid) ||
+                (current.version !== version && (current.version || incomplete))) &&
+            canReload()
+        ) reload();
     }
 
     /** Another device may have annotated the book while this page was not in use. */

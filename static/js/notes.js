@@ -21,7 +21,14 @@
     document.addEventListener("htmx:afterRequest", (e) => setReadOnly(e, false));
 
     function report(event, reason) {
-        if (event.target.closest(".note, .note-form")) alert(`The note was not saved. ${reason}`);
+        const elt = (event.detail && event.detail.elt) || event.target;
+        if (elt.closest(".note, .note-form")) {
+            const verb = event.detail && event.detail.requestConfig && event.detail.requestConfig.verb;
+            const action = verb === "delete" ? "deleted" : "saved";
+            alert(`The note was not ${action}. ${reason}`);
+        } else if (elt.closest("[data-alert-on-error]")) {
+            alert(reason);
+        }
     }
     document.addEventListener("htmx:responseError", (e) => report(e, e.detail.xhr.responseText));
     document.addEventListener("htmx:sendError", (e) => report(e, "Librarian can't be reached."));

@@ -233,6 +233,7 @@ impl TestApp {
         Reader {
             app: self,
             book_id,
+            uuid: attribute("data-book-uuid"),
             tab: NEXT_TAB.fetch_add(1, Ordering::Relaxed),
             saves_sent: 0,
             version: attribute("data-pdf-version"),
@@ -259,6 +260,7 @@ impl TestApp {
 pub struct Reader<'a> {
     app: &'a TestApp,
     book_id: i64,
+    pub uuid: String,
     tab: u32,
     pub saves_sent: u32,
     pub version: String,
@@ -280,8 +282,13 @@ impl Reader<'_> {
     pub async fn send(&mut self, offset: usize, body: &[u8]) -> TestResponse {
         self.saves_sent += 1;
         let uri = format!(
-            "/api/books/{}/annotated.pdf?base={}&offset={offset}&source={}&tab={}&number={}",
-            self.book_id, self.version, self.source, self.tab, self.saves_sent
+            "/api/books/{}/annotated.pdf?base={}&offset={offset}&source={}&uuid={}&tab={}&number={}",
+            self.book_id,
+            self.version,
+            self.source,
+            crate::time_util::url_encode(&self.uuid),
+            self.tab,
+            self.saves_sent
         );
         let req = Request::put(uri).body(Body::from(body.to_vec())).unwrap();
         let res = self.app.send(req).await;

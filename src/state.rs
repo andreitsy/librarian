@@ -2,12 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::time_util::now_rfc3339;
+
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadingProgress {
@@ -49,6 +51,22 @@ pub struct Note {
     /// Markdown.
     pub body: String,
     pub updated_at: String,
+    /// Monotonic revision, bumped on every change so stale edits/deletes are refused even within
+    /// the same second.
+    pub version: i64,
+}
+
+impl Note {
+    pub fn seen(&self) -> String {
+        self.version.to_string()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteNoteResult {
+    Deleted,
+    NotFound,
+    Conflict,
 }
 
 /// A field of a book's metadata that has another value than in Calibre. See `metadata.rs`.
@@ -94,95 +112,93 @@ impl StateStore {
             }
         }
 
-        let conn = Connection::open(path)
+        let mut conn = Connection::open(path)
             .with_context(|| format!("failed to open state DB at {}", path.display()))?;
 
+        // FULL ensures every committed write is synced to disk before Librarian says "Saved".
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              PRAGMA busy_timeout = 5000;
-             PRAGMA foreign_keys = ON;
-
-             CREATE TABLE IF NOT EXISTS reading_progress (
-                 book_id       INTEGER PRIMARY KEY,
-                 book_uuid     TEXT NOT NULL,
-                 current_page  INTEGER NOT NULL DEFAULT 1,
-                 total_pages   INTEGER,
-                 zoom          TEXT NOT NULL DEFAULT 'page-width',
-                 is_finished   INTEGER NOT NULL DEFAULT 0,
-                 updated_at    TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_progress_updated ON reading_progress(updated_at DESC);
-
-             CREATE TABLE IF NOT EXISTS bookmarks (
-                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                 book_id       INTEGER NOT NULL,
-                 page          INTEGER NOT NULL,
-                 label         TEXT NOT NULL DEFAULT '',
-                 created_at    TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id, page, id);
-
-             CREATE TABLE IF NOT EXISTS notes (
-                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                 book_id       INTEGER NOT NULL,
-                 page          INTEGER,
-                 body          TEXT NOT NULL,
-                 created_at    TEXT NOT NULL,
-                 updated_at    TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_notes_book ON notes(book_id, page, id);
-
-             CREATE TABLE IF NOT EXISTS metadata_overrides (
-                 book_id       INTEGER NOT NULL,
-                 field         TEXT NOT NULL,
-                 value         TEXT NOT NULL,
-                 book_uuid     TEXT NOT NULL,
-                 updated_at    TEXT NOT NULL,
-                 PRIMARY KEY (book_id, field)
-             );
-
-             CREATE TABLE IF NOT EXISTS favorites (
-                 book_id       INTEGER PRIMARY KEY,
-                 created_at    TEXT NOT NULL
-             );
-
-             CREATE TABLE IF NOT EXISTS pdf_cache (
-                 book_id          INTEGER PRIMARY KEY,
-                 source_format    TEXT NOT NULL,
-                 source_mtime     INTEGER NOT NULL,
-                 source_size      INTEGER NOT NULL,
-                 cache_filename   TEXT NOT NULL,
-                 pdf_size         INTEGER NOT NULL,
-                 created_at       TEXT NOT NULL,
-                 last_accessed_at TEXT NOT NULL
-             );
-
-             CREATE TABLE IF NOT EXISTS annotated_pdfs (
-                 book_id       INTEGER PRIMARY KEY,
-                 book_uuid     TEXT NOT NULL,
-                 source        TEXT NOT NULL
-             );",
+             PRAGMA foreign_keys = ON;",
         )?;
+
+        migrate(&mut conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    pub fn get_progress(&self, book_id: i64) -> Result<Option<ReadingProgress>> {
+    /// Fill in `book_uuid` on rows migrated from older versions where `book_uuid` was not stored
+    /// and could not be inferred from other tables in `state.db`.
+    pub fn backfill_book_uuids(&self, books: &[(i64, String)]) -> Result<()> {
+        if books.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("state db mutex poisoned");
+        let needs_backfill: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE book_uuid = '')
+                 OR EXISTS(SELECT 1 FROM bookmarks WHERE book_uuid = '')
+                 OR EXISTS(SELECT 1 FROM favorites WHERE book_uuid = '')
+                 OR EXISTS(SELECT 1 FROM reading_progress WHERE book_uuid = '')
+                 OR EXISTS(SELECT 1 FROM metadata_overrides WHERE book_uuid = '')
+                 OR EXISTS(SELECT 1 FROM annotated_pdfs WHERE book_uuid = '')",
+            [],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !needs_backfill {
+            return Ok(());
+        }
+
+        let tx = conn.transaction()?;
+        for (book_id, uuid) in books {
+            if uuid.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "UPDATE notes SET book_uuid = ?2 WHERE book_id = ?1 AND book_uuid = ''",
+                params![book_id, uuid],
+            )?;
+            tx.execute(
+                "UPDATE bookmarks SET book_uuid = ?2 WHERE book_id = ?1 AND book_uuid = ''",
+                params![book_id, uuid],
+            )?;
+            for table in [
+                "favorites",
+                "reading_progress",
+                "metadata_overrides",
+                "annotated_pdfs",
+            ] {
+                tx.execute(
+                    &format!(
+                        "UPDATE OR IGNORE {table} SET book_uuid = ?2 WHERE book_id = ?1 AND book_uuid = ''"
+                    ),
+                    params![book_id, uuid],
+                )?;
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE book_id = ?1 AND book_uuid = ''"),
+                    params![book_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_progress(&self, book_id: i64, book_uuid: &str) -> Result<Option<ReadingProgress>> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         conn.query_row(
             "SELECT book_id, book_uuid, current_page, total_pages, zoom, is_finished, updated_at
-             FROM reading_progress WHERE book_id = ?1",
-            params![book_id],
+             FROM reading_progress WHERE book_id = ?1 AND book_uuid = ?2",
+            params![book_id, book_uuid],
             row_to_progress,
         )
         .optional()
         .map_err(Into::into)
     }
 
-    pub fn get_all_progress(&self) -> Result<HashMap<i64, ReadingProgress>> {
+    pub fn get_all_progress(&self) -> Result<HashMap<(i64, String), ReadingProgress>> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT book_id, book_uuid, current_page, total_pages, zoom, is_finished, updated_at
@@ -192,11 +208,12 @@ impl StateStore {
         let mut out = HashMap::new();
         for row in rows {
             let p = row?;
-            out.insert(p.book_id, p);
+            out.insert((p.book_id, p.book_uuid.clone()), p);
         }
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn get_continue_reading(&self, limit: usize) -> Result<Vec<ReadingProgress>> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         let mut stmt = conn.prepare(
@@ -230,8 +247,8 @@ impl StateStore {
         let existing = conn
             .query_row(
                 "SELECT book_id, book_uuid, current_page, total_pages, zoom, is_finished, updated_at
-                 FROM reading_progress WHERE book_id = ?1",
-                params![book_id],
+                 FROM reading_progress WHERE book_id = ?1 AND book_uuid = ?2",
+                params![book_id, book_uuid],
                 row_to_progress,
             )
             .optional()?;
@@ -258,8 +275,7 @@ impl StateStore {
         conn.execute(
             "INSERT INTO reading_progress (book_id, book_uuid, current_page, total_pages, zoom, is_finished, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(book_id) DO UPDATE SET
-                 book_uuid = excluded.book_uuid,
+             ON CONFLICT(book_id, book_uuid) DO UPDATE SET
                  current_page = excluded.current_page,
                  total_pages = COALESCE(excluded.total_pages, reading_progress.total_pages),
                  zoom = excluded.zoom,
@@ -288,24 +304,24 @@ impl StateStore {
     }
 
     /// Mark a book as finished, or as still being read. Returns the new value.
-    pub fn toggle_finished(&self, book_id: i64) -> Result<bool> {
+    pub fn toggle_finished(&self, book_id: i64, book_uuid: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         let finished: Option<i64> = conn
             .query_row(
                 "UPDATE reading_progress SET is_finished = 1 - is_finished
-                 WHERE book_id = ?1 RETURNING is_finished",
-                params![book_id],
+                 WHERE book_id = ?1 AND book_uuid = ?2 RETURNING is_finished",
+                params![book_id, book_uuid],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(finished == Some(1))
     }
 
-    pub fn get_annotated_pdf(&self, book_id: i64) -> Result<Option<AnnotatedPdf>> {
+    pub fn get_annotated_pdf(&self, book_id: i64, book_uuid: &str) -> Result<Option<AnnotatedPdf>> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         conn.query_row(
-            "SELECT book_uuid, source FROM annotated_pdfs WHERE book_id = ?1",
-            params![book_id],
+            "SELECT book_uuid, source FROM annotated_pdfs WHERE book_id = ?1 AND book_uuid = ?2",
+            params![book_id, book_uuid],
             |r| {
                 Ok(AnnotatedPdf {
                     book_uuid: r.get(0)?,
@@ -315,6 +331,21 @@ impl StateStore {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    pub fn list_annotated_pdfs(&self) -> Result<Vec<(i64, AnnotatedPdf)>> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT book_id, book_uuid, source FROM annotated_pdfs")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                AnnotatedPdf {
+                    book_uuid: r.get(1)?,
+                    source: r.get(2)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn set_annotated_pdf(&self, book_id: i64, pdf: &AnnotatedPdf) -> Result<()> {
@@ -327,24 +358,24 @@ impl StateStore {
         Ok(())
     }
 
-    pub fn delete_annotated_pdf(&self, book_id: i64) -> Result<()> {
+    pub fn delete_annotated_pdf(&self, book_id: i64, book_uuid: &str) -> Result<()> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         conn.execute(
-            "DELETE FROM annotated_pdfs WHERE book_id = ?1",
-            params![book_id],
+            "DELETE FROM annotated_pdfs WHERE book_id = ?1 AND book_uuid = ?2",
+            params![book_id, book_uuid],
         )?;
         Ok(())
     }
 
-    pub fn list_bookmarks(&self, book_id: i64) -> Result<Vec<Bookmark>> {
+    pub fn list_bookmarks(&self, book_id: i64, book_uuid: &str) -> Result<Vec<Bookmark>> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, book_id, page, label, created_at
              FROM bookmarks
-             WHERE book_id = ?1
+             WHERE book_id = ?1 AND book_uuid = ?2
              ORDER BY page ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![book_id], |r| {
+        let rows = stmt.query_map(params![book_id, book_uuid], |r| {
             Ok(Bookmark {
                 id: r.get(0)?,
                 book_id: r.get(1)?,
@@ -360,14 +391,21 @@ impl StateStore {
         Ok(out)
     }
 
-    pub fn add_bookmark(&self, book_id: i64, page: i64, label: &str) -> Result<Bookmark> {
+    pub fn add_bookmark(
+        &self,
+        book_id: i64,
+        book_uuid: &str,
+        page: i64,
+        label: &str,
+    ) -> Result<Bookmark> {
         let now = now_rfc3339();
         let page = page.max(1);
         let clean_label = label.trim().to_string();
         let conn = self.conn.lock().expect("state db mutex poisoned");
         conn.execute(
-            "INSERT INTO bookmarks (book_id, page, label, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![book_id, page, clean_label, now],
+            "INSERT INTO bookmarks (book_id, book_uuid, page, label, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![book_id, book_uuid, page, clean_label, now],
         )?;
         let id = conn.last_insert_rowid();
         Ok(Bookmark {
@@ -386,71 +424,118 @@ impl StateStore {
     }
 
     /// Notes on the book as a whole come first, then those on its pages.
-    pub fn list_notes(&self, book_id: i64) -> Result<Vec<Note>> {
+    pub fn list_notes(&self, book_id: i64, book_uuid: &str) -> Result<Vec<Note>> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, page, body, updated_at FROM notes
-             WHERE book_id = ?1 ORDER BY page, id",
+            "SELECT id, page, body, updated_at, version FROM notes
+             WHERE book_id = ?1 AND book_uuid = ?2 ORDER BY page, id",
         )?;
-        let rows = stmt.query_map(params![book_id], |r| {
+        let rows = stmt.query_map(params![book_id, book_uuid], |r| {
             Ok(Note {
                 id: r.get(0)?,
                 page: r.get(1)?,
                 body: r.get(2)?,
                 updated_at: r.get(3)?,
+                version: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub fn add_note(&self, book_id: i64, page: Option<i64>, body: String) -> Result<Note> {
+    pub fn add_note(
+        &self,
+        book_id: i64,
+        book_uuid: &str,
+        page: Option<i64>,
+        body: String,
+    ) -> Result<Note> {
         let now = now_rfc3339();
         let conn = self.conn.lock().expect("state db mutex poisoned");
         conn.execute(
-            "INSERT INTO notes (book_id, page, body, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![book_id, page, body, now],
+            "INSERT INTO notes (book_id, book_uuid, page, body, created_at, updated_at, version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1)",
+            params![book_id, book_uuid, page, body, now],
         )?;
         Ok(Note {
             id: conn.last_insert_rowid(),
             page,
             body,
             updated_at: now,
+            version: 1,
         })
     }
 
-    /// Change a note that was last changed at `seen`. Returns `None`, and leaves the note alone, if
+    /// Change a note that was last seen at `seen`. Returns `None`, and leaves the note alone, if
     /// it was changed again or deleted since then.
     pub fn update_note(
         &self,
         book_id: i64,
+        book_uuid: &str,
         id: i64,
         seen: &str,
         page: Option<i64>,
         body: String,
     ) -> Result<Option<Note>> {
+        let Ok(seen_version) = seen.parse::<i64>() else {
+            return Ok(None);
+        };
         let now = now_rfc3339();
+        let next_version = seen_version.saturating_add(1);
         let conn = self.conn.lock().expect("state db mutex poisoned");
         let changed = conn.execute(
-            "UPDATE notes SET page = ?4, body = ?5, updated_at = ?6
-             WHERE id = ?2 AND book_id = ?1 AND updated_at = ?3",
-            params![book_id, id, seen, page, body, now],
+            "UPDATE notes SET page = ?5, body = ?6, updated_at = ?7, version = ?8
+             WHERE id = ?2 AND book_id = ?1 AND book_uuid = ?3 AND version = ?4",
+            params![
+                book_id,
+                id,
+                book_uuid,
+                seen_version,
+                page,
+                body,
+                now,
+                next_version
+            ],
         )?;
         Ok((changed == 1).then_some(Note {
             id,
             page,
             body,
             updated_at: now,
+            version: next_version,
         }))
     }
 
-    pub fn delete_note(&self, book_id: i64, id: i64) -> Result<bool> {
+    /// Delete a note only if it is still at `seen`. If it was changed since then, refuse without
+    /// deleting so newer text written on another device is not lost.
+    pub fn delete_note(
+        &self,
+        book_id: i64,
+        book_uuid: &str,
+        id: i64,
+        seen: &str,
+    ) -> Result<DeleteNoteResult> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
-        let n = conn.execute(
-            "DELETE FROM notes WHERE id = ?1 AND book_id = ?2",
-            params![id, book_id],
-        )?;
-        Ok(n > 0)
+        if let Ok(seen_version) = seen.parse::<i64>() {
+            let deleted = conn.execute(
+                "DELETE FROM notes WHERE id = ?1 AND book_id = ?2 AND book_uuid = ?3 AND version = ?4",
+                params![id, book_id, book_uuid, seen_version],
+            )?;
+            if deleted == 1 {
+                return Ok(DeleteNoteResult::Deleted);
+            }
+        }
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM notes WHERE id = ?1 AND book_id = ?2 AND book_uuid = ?3",
+                params![id, book_id, book_uuid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(if exists.is_some() {
+            DeleteNoteResult::Conflict
+        } else {
+            DeleteNoteResult::NotFound
+        })
     }
 
     pub fn list_overrides(&self) -> Result<Vec<Override>> {
@@ -482,13 +567,14 @@ impl StateStore {
             match value {
                 Some(value) => tx.execute(
                     "INSERT OR REPLACE INTO metadata_overrides
-                         (book_id, field, value, book_uuid, updated_at)
+                         (book_id, book_uuid, field, value, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![book_id, field, value, book_uuid, now],
+                    params![book_id, book_uuid, field, value, now],
                 )?,
                 None => tx.execute(
-                    "DELETE FROM metadata_overrides WHERE book_id = ?1 AND field = ?2",
-                    params![book_id, field],
+                    "DELETE FROM metadata_overrides
+                     WHERE book_id = ?1 AND book_uuid = ?2 AND field = ?3",
+                    params![book_id, book_uuid, field],
                 )?,
             };
         }
@@ -496,19 +582,19 @@ impl StateStore {
         Ok(())
     }
 
-    pub fn delete_overrides(&self, book_id: i64) -> Result<()> {
+    pub fn delete_overrides(&self, book_id: i64, book_uuid: &str) -> Result<()> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         conn.execute(
-            "DELETE FROM metadata_overrides WHERE book_id = ?1",
-            params![book_id],
+            "DELETE FROM metadata_overrides WHERE book_id = ?1 AND book_uuid = ?2",
+            params![book_id, book_uuid],
         )?;
         Ok(())
     }
 
-    pub fn get_favorites(&self) -> Result<HashSet<i64>> {
+    pub fn get_favorites(&self) -> Result<HashSet<(i64, String)>> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
-        let mut stmt = conn.prepare("SELECT book_id FROM favorites")?;
-        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        let mut stmt = conn.prepare("SELECT book_id, book_uuid FROM favorites")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut set = HashSet::new();
         for row in rows {
             set.insert(row?);
@@ -516,34 +602,37 @@ impl StateStore {
         Ok(set)
     }
 
-    pub fn is_favorite(&self, book_id: i64) -> Result<bool> {
+    pub fn is_favorite(&self, book_id: i64, book_uuid: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         let exists: Option<i64> = conn
             .query_row(
-                "SELECT 1 FROM favorites WHERE book_id = ?1",
-                params![book_id],
+                "SELECT 1 FROM favorites WHERE book_id = ?1 AND book_uuid = ?2",
+                params![book_id, book_uuid],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(exists.is_some())
     }
 
-    pub fn toggle_favorite(&self, book_id: i64) -> Result<bool> {
+    pub fn toggle_favorite(&self, book_id: i64, book_uuid: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         let exists: Option<i64> = conn
             .query_row(
-                "SELECT 1 FROM favorites WHERE book_id = ?1",
-                params![book_id],
+                "SELECT 1 FROM favorites WHERE book_id = ?1 AND book_uuid = ?2",
+                params![book_id, book_uuid],
                 |r| r.get(0),
             )
             .optional()?;
         if exists.is_some() {
-            conn.execute("DELETE FROM favorites WHERE book_id = ?1", params![book_id])?;
+            conn.execute(
+                "DELETE FROM favorites WHERE book_id = ?1 AND book_uuid = ?2",
+                params![book_id, book_uuid],
+            )?;
             Ok(false)
         } else {
             conn.execute(
-                "INSERT INTO favorites (book_id, created_at) VALUES (?1, ?2)",
-                params![book_id, now_rfc3339()],
+                "INSERT INTO favorites (book_id, book_uuid, created_at) VALUES (?1, ?2, ?3)",
+                params![book_id, book_uuid, now_rfc3339()],
             )?;
             Ok(true)
         }
@@ -681,6 +770,192 @@ impl StateStore {
     }
 }
 
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if current > CURRENT_SCHEMA_VERSION {
+        bail!(
+            "state.db schema version {current} is newer than supported ({CURRENT_SCHEMA_VERSION})"
+        );
+    }
+
+    type MigrationStep = (i64, fn(&Transaction<'_>) -> Result<()>);
+    let steps: &[MigrationStep] = &[
+        (1, migrate_v1_initial_schema),
+        (2, migrate_v2_book_uuids_and_note_version),
+    ];
+
+    for &(target, step) in steps {
+        if current < target {
+            let tx = conn.transaction()?;
+            step(&tx).with_context(|| format!("failed to migrate state.db to version {target}"))?;
+            tx.pragma_update(None, "user_version", target)?;
+            tx.commit()?;
+            info!(schema_version = target, "migrated state.db");
+        }
+    }
+
+    Ok(())
+}
+
+fn migrate_v1_initial_schema(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS reading_progress (
+             book_id       INTEGER PRIMARY KEY,
+             book_uuid     TEXT NOT NULL,
+             current_page  INTEGER NOT NULL DEFAULT 1,
+             total_pages   INTEGER,
+             zoom          TEXT NOT NULL DEFAULT 'page-width',
+             is_finished   INTEGER NOT NULL DEFAULT 0,
+             updated_at    TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_progress_updated ON reading_progress(updated_at DESC);
+
+         CREATE TABLE IF NOT EXISTS bookmarks (
+             id            INTEGER PRIMARY KEY AUTOINCREMENT,
+             book_id       INTEGER NOT NULL,
+             page          INTEGER NOT NULL,
+             label         TEXT NOT NULL DEFAULT '',
+             created_at    TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id, page, id);
+
+         CREATE TABLE IF NOT EXISTS notes (
+             id            INTEGER PRIMARY KEY AUTOINCREMENT,
+             book_id       INTEGER NOT NULL,
+             page          INTEGER,
+             body          TEXT NOT NULL,
+             created_at    TEXT NOT NULL,
+             updated_at    TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_notes_book ON notes(book_id, page, id);
+
+         CREATE TABLE IF NOT EXISTS metadata_overrides (
+             book_id       INTEGER NOT NULL,
+             field         TEXT NOT NULL,
+             value         TEXT NOT NULL,
+             book_uuid     TEXT NOT NULL,
+             updated_at    TEXT NOT NULL,
+             PRIMARY KEY (book_id, field)
+         );
+
+         CREATE TABLE IF NOT EXISTS favorites (
+             book_id       INTEGER PRIMARY KEY,
+             created_at    TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS pdf_cache (
+             book_id          INTEGER PRIMARY KEY,
+             source_format    TEXT NOT NULL,
+             source_mtime     INTEGER NOT NULL,
+             source_size      INTEGER NOT NULL,
+             cache_filename   TEXT NOT NULL,
+             pdf_size         INTEGER NOT NULL,
+             created_at       TEXT NOT NULL,
+             last_accessed_at TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS annotated_pdfs (
+             book_id       INTEGER PRIMARY KEY,
+             book_uuid     TEXT NOT NULL,
+             source        TEXT NOT NULL
+         );",
+    )?;
+    Ok(())
+}
+
+fn migrate_v2_book_uuids_and_note_version(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE reading_progress_v2 (
+             book_id       INTEGER NOT NULL,
+             book_uuid     TEXT NOT NULL,
+             current_page  INTEGER NOT NULL DEFAULT 1,
+             total_pages   INTEGER,
+             zoom          TEXT NOT NULL DEFAULT 'page-width',
+             is_finished   INTEGER NOT NULL DEFAULT 0,
+             updated_at    TEXT NOT NULL,
+             PRIMARY KEY (book_id, book_uuid)
+         );
+         INSERT INTO reading_progress_v2
+             (book_id, book_uuid, current_page, total_pages, zoom, is_finished, updated_at)
+         SELECT book_id, book_uuid, current_page, total_pages, zoom, is_finished, updated_at
+         FROM reading_progress;
+         DROP TABLE reading_progress;
+         ALTER TABLE reading_progress_v2 RENAME TO reading_progress;
+         CREATE INDEX idx_progress_updated ON reading_progress(updated_at DESC);
+
+         CREATE TABLE metadata_overrides_v2 (
+             book_id       INTEGER NOT NULL,
+             book_uuid     TEXT NOT NULL,
+             field         TEXT NOT NULL,
+             value         TEXT NOT NULL,
+             updated_at    TEXT NOT NULL,
+             PRIMARY KEY (book_id, book_uuid, field)
+         );
+         INSERT INTO metadata_overrides_v2 (book_id, book_uuid, field, value, updated_at)
+         SELECT book_id, book_uuid, field, value, updated_at
+         FROM metadata_overrides;
+         DROP TABLE metadata_overrides;
+         ALTER TABLE metadata_overrides_v2 RENAME TO metadata_overrides;
+
+         CREATE TABLE annotated_pdfs_v2 (
+             book_id       INTEGER NOT NULL,
+             book_uuid     TEXT NOT NULL,
+             source        TEXT NOT NULL,
+             PRIMARY KEY (book_id, book_uuid)
+         );
+         INSERT INTO annotated_pdfs_v2 (book_id, book_uuid, source)
+         SELECT book_id, book_uuid, source
+         FROM annotated_pdfs;
+         DROP TABLE annotated_pdfs;
+         ALTER TABLE annotated_pdfs_v2 RENAME TO annotated_pdfs;
+
+         CREATE TABLE favorites_v2 (
+             book_id       INTEGER NOT NULL,
+             book_uuid     TEXT NOT NULL,
+             created_at    TEXT NOT NULL,
+             PRIMARY KEY (book_id, book_uuid)
+         );
+         INSERT INTO favorites_v2 (book_id, book_uuid, created_at)
+         SELECT f.book_id,
+                COALESCE(
+                    (SELECT rp.book_uuid FROM reading_progress rp WHERE rp.book_id = f.book_id AND rp.book_uuid != '' LIMIT 1),
+                    (SELECT ap.book_uuid FROM annotated_pdfs ap WHERE ap.book_id = f.book_id AND ap.book_uuid != '' LIMIT 1),
+                    (SELECT mo.book_uuid FROM metadata_overrides mo WHERE mo.book_id = f.book_id AND mo.book_uuid != '' LIMIT 1),
+                    ''
+                ),
+                f.created_at
+         FROM favorites f;
+         DROP TABLE favorites;
+         ALTER TABLE favorites_v2 RENAME TO favorites;
+
+         ALTER TABLE bookmarks ADD COLUMN book_uuid TEXT NOT NULL DEFAULT '';
+         UPDATE bookmarks
+         SET book_uuid = COALESCE(
+             (SELECT rp.book_uuid FROM reading_progress rp WHERE rp.book_id = bookmarks.book_id AND rp.book_uuid != '' LIMIT 1),
+             (SELECT ap.book_uuid FROM annotated_pdfs ap WHERE ap.book_id = bookmarks.book_id AND ap.book_uuid != '' LIMIT 1),
+             (SELECT mo.book_uuid FROM metadata_overrides mo WHERE mo.book_id = bookmarks.book_id AND mo.book_uuid != '' LIMIT 1),
+             ''
+         )
+         WHERE book_uuid = '';
+         DROP INDEX IF EXISTS idx_bookmarks_book;
+         CREATE INDEX idx_bookmarks_book ON bookmarks(book_id, book_uuid, page, id);
+
+         ALTER TABLE notes ADD COLUMN book_uuid TEXT NOT NULL DEFAULT '';
+         ALTER TABLE notes ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+         UPDATE notes
+         SET book_uuid = COALESCE(
+             (SELECT rp.book_uuid FROM reading_progress rp WHERE rp.book_id = notes.book_id AND rp.book_uuid != '' LIMIT 1),
+             (SELECT ap.book_uuid FROM annotated_pdfs ap WHERE ap.book_id = notes.book_id AND ap.book_uuid != '' LIMIT 1),
+             (SELECT mo.book_uuid FROM metadata_overrides mo WHERE mo.book_id = notes.book_id AND mo.book_uuid != '' LIMIT 1),
+             ''
+         )
+         WHERE book_uuid = '';
+         DROP INDEX IF EXISTS idx_notes_book;
+         CREATE INDEX idx_notes_book ON notes(book_id, book_uuid, page, id);",
+    )?;
+    Ok(())
+}
+
 fn row_to_progress(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReadingProgress> {
     Ok(ReadingProgress {
         book_id: r.get(0)?,
@@ -710,14 +985,18 @@ mod tests {
         assert_eq!(p.percent(), 15);
         assert!(!p.is_finished);
 
-        let bm = store.add_bookmark(42, 15, "Key theorem").unwrap();
-        assert_eq!(store.list_bookmarks(42).unwrap().len(), 1);
+        let bm = store
+            .add_bookmark(42, "uuid-42", 15, "Key theorem")
+            .unwrap();
+        assert_eq!(store.list_bookmarks(42, "uuid-42").unwrap().len(), 1);
+        assert!(store.list_bookmarks(42, "other-uuid").unwrap().is_empty());
         assert!(store.delete_bookmark(bm.id).unwrap());
-        assert!(store.list_bookmarks(42).unwrap().is_empty());
+        assert!(store.list_bookmarks(42, "uuid-42").unwrap().is_empty());
 
-        assert!(store.toggle_favorite(42).unwrap());
-        assert!(store.is_favorite(42).unwrap());
-        assert!(!store.toggle_favorite(42).unwrap());
+        assert!(store.toggle_favorite(42, "uuid-42").unwrap());
+        assert!(store.is_favorite(42, "uuid-42").unwrap());
+        assert!(!store.is_favorite(42, "other-uuid").unwrap());
+        assert!(!store.toggle_favorite(42, "uuid-42").unwrap());
     }
 
     #[test]
@@ -733,14 +1012,182 @@ mod tests {
         assert!(turn_to(100), "reaching the last page finishes the book");
         assert!(!turn_to(99), "leaving it again does not");
 
-        assert!(store.toggle_finished(1).unwrap());
+        assert!(store.toggle_finished(1, "uuid-1").unwrap());
         assert!(turn_to(98), "a book finished by hand stays finished");
         assert!(store.get_continue_reading(8).unwrap().is_empty());
-        assert!(!store.toggle_finished(1).unwrap());
+        assert!(!store.toggle_finished(1, "uuid-1").unwrap());
         assert_eq!(store.get_continue_reading(8).unwrap().len(), 1);
 
         assert!(turn_to(100));
-        assert!(!store.toggle_finished(1).unwrap());
+        assert!(!store.toggle_finished(1, "uuid-1").unwrap());
         assert!(!turn_to(100), "reopening the last page keeps the choice");
+    }
+
+    #[test]
+    fn uses_full_synchronous_durability_and_sets_user_version() {
+        let dir = TestDir::new();
+        let store = StateStore::open(&dir.join("state.db")).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 2, "PRAGMA synchronous should be FULL (2)");
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn keeps_data_of_different_uuids_with_same_book_id_apart() {
+        let dir = TestDir::new();
+        let store = StateStore::open(&dir.join("state.db")).unwrap();
+
+        store
+            .upsert_progress(1, "uuid-a", 10, Some(100), None, None)
+            .unwrap();
+        store
+            .upsert_progress(1, "uuid-b", 50, Some(200), None, None)
+            .unwrap();
+        assert_eq!(
+            store.get_progress(1, "uuid-a").unwrap().unwrap().current_page,
+            10
+        );
+        assert_eq!(
+            store.get_progress(1, "uuid-b").unwrap().unwrap().current_page,
+            50
+        );
+
+        store.add_note(1, "uuid-a", None, "Note A".into()).unwrap();
+        store.add_note(1, "uuid-b", None, "Note B".into()).unwrap();
+        assert_eq!(store.list_notes(1, "uuid-a").unwrap()[0].body, "Note A");
+        assert_eq!(store.list_notes(1, "uuid-b").unwrap()[0].body, "Note B");
+
+        store
+            .set_overrides(1, "uuid-a", &[("title", Some("Title A".into()))])
+            .unwrap();
+        store
+            .set_overrides(1, "uuid-b", &[("title", Some("Title B".into()))])
+            .unwrap();
+        store.delete_overrides(1, "uuid-b").unwrap();
+        let remaining = store.list_overrides().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].book_uuid, "uuid-a");
+        assert_eq!(remaining[0].value, "Title A");
+
+        store.toggle_favorite(1, "uuid-a").unwrap();
+        assert!(store.is_favorite(1, "uuid-a").unwrap());
+        assert!(!store.is_favorite(1, "uuid-b").unwrap());
+        store.toggle_favorite(1, "uuid-b").unwrap();
+        store.toggle_favorite(1, "uuid-b").unwrap();
+        assert!(store.is_favorite(1, "uuid-a").unwrap());
+
+        store
+            .set_annotated_pdf(
+                1,
+                &AnnotatedPdf {
+                    book_uuid: "uuid-a".into(),
+                    source: "PDF-1-10".into(),
+                },
+            )
+            .unwrap();
+        store
+            .set_annotated_pdf(
+                1,
+                &AnnotatedPdf {
+                    book_uuid: "uuid-b".into(),
+                    source: "PDF-2-20".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_annotated_pdf(1, "uuid-a").unwrap().unwrap().source,
+            "PDF-1-10"
+        );
+        assert_eq!(
+            store.get_annotated_pdf(1, "uuid-b").unwrap().unwrap().source,
+            "PDF-2-20"
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_unversioned_database_and_backfills_uuids() {
+        let dir = TestDir::new();
+        let db_path = dir.join("state.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE reading_progress (
+                     book_id INTEGER PRIMARY KEY, book_uuid TEXT NOT NULL,
+                     current_page INTEGER NOT NULL DEFAULT 1, total_pages INTEGER,
+                     zoom TEXT NOT NULL DEFAULT 'page-width', is_finished INTEGER NOT NULL DEFAULT 0,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE bookmarks (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, book_id INTEGER NOT NULL,
+                     page INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE notes (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, book_id INTEGER NOT NULL,
+                     page INTEGER, body TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE metadata_overrides (
+                     book_id INTEGER NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL,
+                     book_uuid TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (book_id, field)
+                 );
+                 CREATE TABLE favorites (
+                     book_id INTEGER PRIMARY KEY, created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE pdf_cache (
+                     book_id INTEGER PRIMARY KEY, source_format TEXT NOT NULL,
+                     source_mtime INTEGER NOT NULL, source_size INTEGER NOT NULL,
+                     cache_filename TEXT NOT NULL, pdf_size INTEGER NOT NULL,
+                     created_at TEXT NOT NULL, last_accessed_at TEXT NOT NULL
+                 );
+                 CREATE TABLE annotated_pdfs (
+                     book_id INTEGER PRIMARY KEY, book_uuid TEXT NOT NULL, source TEXT NOT NULL
+                 );
+
+                 INSERT INTO reading_progress VALUES (1, 'uuid-1', 7, 20, 'page-width', 0, '2026-01-01T00:00:00Z');
+                 INSERT INTO bookmarks (book_id, page, label, created_at) VALUES (1, 3, 'intro', '2026-01-01T00:00:00Z');
+                 INSERT INTO notes (book_id, page, body, created_at, updated_at) VALUES (1, 3, 'hello', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO notes (book_id, page, body, created_at, updated_at) VALUES (2, NULL, 'book2 note', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO favorites VALUES (1, '2026-01-01T00:00:00Z'), (2, '2026-01-01T00:00:00Z');
+                 INSERT INTO metadata_overrides VALUES (1, 'title', 'Edited', 'uuid-1', '2026-01-01T00:00:00Z');
+                 INSERT INTO annotated_pdfs VALUES (1, 'uuid-1', 'PDF-1-100');",
+            )
+            .unwrap();
+        }
+
+        let store = StateStore::open(&db_path).unwrap();
+        // Book 1 had progress, so its notes/bookmarks/favorites were backfilled immediately.
+        assert_eq!(store.list_bookmarks(1, "uuid-1").unwrap().len(), 1);
+        assert_eq!(store.list_notes(1, "uuid-1").unwrap().len(), 1);
+        assert!(store.is_favorite(1, "uuid-1").unwrap());
+        assert_eq!(store.list_overrides().unwrap().len(), 1);
+        assert_eq!(
+            store.get_annotated_pdf(1, "uuid-1").unwrap().unwrap().source,
+            "PDF-1-100"
+        );
+
+        // Book 2 had no progress/override/annotated row, so catalog backfill populates its uuid.
+        assert!(store.list_notes(2, "uuid-2").unwrap().is_empty());
+        store
+            .backfill_book_uuids(&[(1, "uuid-1".into()), (2, "uuid-2".into())])
+            .unwrap();
+        assert_eq!(store.list_notes(2, "uuid-2").unwrap()[0].body, "book2 note");
+        assert!(store.is_favorite(2, "uuid-2").unwrap());
+    }
+
+    #[test]
+    fn refuses_database_from_newer_version() {
+        let dir = TestDir::new();
+        let db_path = dir.join("state.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        assert!(StateStore::open(&db_path).is_err());
     }
 }
