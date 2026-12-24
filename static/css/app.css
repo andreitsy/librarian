@@ -605,6 +605,19 @@ a { color: inherit; text-decoration: none; }
     font-size: 1rem;
 }
 
+.btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.note-warning {
+    padding: 0.5rem 0.75rem;
+    background: rgba(245, 185, 66, 0.14);
+    border: 1px solid rgba(245, 185, 66, 0.4);
+    border-radius: 6px;
+}
+
 .fmt-tag {
     display: inline-block;
     padding: 0.14rem 0.45rem;

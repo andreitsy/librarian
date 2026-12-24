@@ -1,3 +1,4 @@
+mod annotations;
 mod calibre;
 mod config;
 mod converter;
@@ -15,6 +16,7 @@ use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+use crate::annotations::AnnotatedPdfs;
 use crate::calibre::CatalogStore;
 use crate::config::{CliAction, Config};
 use crate::converter::PdfConverter;
@@ -44,6 +46,8 @@ async fn main() -> anyhow::Result<()> {
     let catalog = CatalogStore::new(config.metadata_db.clone(), config.catalog_refresh_secs);
     let state_store = StateStore::open(&config.state_db)?;
     let converter = PdfConverter::new(config.clone(), state_store.clone());
+    let annotations =
+        AnnotatedPdfs::new(&config.data_dir, &config.calibre_dir, state_store.clone());
 
     let bind_addr = config.bind_addr;
     info!(
@@ -69,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
         catalog,
         state: state_store,
         converter,
+        annotations,
     });
 
     let app = build_router(app_state);

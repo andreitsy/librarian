@@ -270,7 +270,7 @@ impl PdfConverter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestApp, SAMPLE_PDF};
+    use crate::test_support::{names_in, TestApp, SAMPLE_PDF};
 
     #[tokio::test]
     async fn converts_again_after_the_source_file_changes() {
@@ -283,12 +283,6 @@ mod tests {
         std::fs::write(app.dir.join(source), &edited).unwrap();
         app.wait_until_converted(2).await;
         assert_eq!(app.get("/books/2/file.pdf").await.body, edited);
-    }
-
-    fn names_in(dir: &Path) -> Vec<String> {
-        let entries = std::fs::read_dir(dir).unwrap();
-        let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
-        names.collect()
     }
 
     #[tokio::test]

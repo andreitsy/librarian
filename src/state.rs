@@ -49,6 +49,13 @@ pub struct PdfCacheEntry {
     pub cache_filename: String,
 }
 
+/// Which book, and which version of its file, an annotated copy was made from.
+#[derive(Clone, Debug)]
+pub struct AnnotatedPdf {
+    pub book_uuid: String,
+    pub source: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CacheStats {
     pub cached_pdfs: usize,
@@ -111,6 +118,12 @@ impl StateStore {
                  pdf_size         INTEGER NOT NULL,
                  created_at       TEXT NOT NULL,
                  last_accessed_at TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS annotated_pdfs (
+                 book_id       INTEGER PRIMARY KEY,
+                 book_uuid     TEXT NOT NULL,
+                 source        TEXT NOT NULL
              );",
         )?;
 
@@ -248,6 +261,41 @@ impl StateStore {
             )
             .optional()?;
         Ok(finished == Some(1))
+    }
+
+    pub fn get_annotated_pdf(&self, book_id: i64) -> Result<Option<AnnotatedPdf>> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        conn.query_row(
+            "SELECT book_uuid, source FROM annotated_pdfs WHERE book_id = ?1",
+            params![book_id],
+            |r| {
+                Ok(AnnotatedPdf {
+                    book_uuid: r.get(0)?,
+                    source: r.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_annotated_pdf(&self, book_id: i64, pdf: &AnnotatedPdf) -> Result<()> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO annotated_pdfs (book_id, book_uuid, source)
+             VALUES (?1, ?2, ?3)",
+            params![book_id, pdf.book_uuid, pdf.source],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_annotated_pdf(&self, book_id: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        conn.execute(
+            "DELETE FROM annotated_pdfs WHERE book_id = ?1",
+            params![book_id],
+        )?;
+        Ok(())
     }
 
     pub fn list_bookmarks(&self, book_id: i64) -> Result<Vec<Bookmark>> {

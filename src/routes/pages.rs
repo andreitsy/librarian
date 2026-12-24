@@ -12,7 +12,7 @@ use crate::calibre::{matches_query, Book, BookFormat, BookIdentifier, FacetCount
 use crate::converter::ConversionState;
 use crate::routes::AppState;
 use crate::state::{Bookmark, ReadingProgress};
-use crate::time_util::url_encode;
+use crate::time_util::{format_bytes, format_rfc3339, url_encode};
 
 #[derive(Default, Deserialize)]
 pub struct BooksQuery {
@@ -163,6 +163,13 @@ struct BookDetailTemplate {
     progress: Option<ReadingProgress>,
     progress_percent: u8,
     bookmarks: Vec<Bookmark>,
+    annotated: Option<AnnotatedView>,
+}
+
+struct AnnotatedView {
+    saved_at: String,
+    size: String,
+    original_changed: bool,
 }
 
 #[derive(Clone)]
@@ -201,6 +208,9 @@ struct ReaderTemplate {
     initial_page: i64,
     initial_zoom: String,
     raw_pdf_url: String,
+    pdf_version: String,
+    pdf_source: String,
+    annotated: bool,
     pdfjs_iframe_url: String,
     pdfjs_available: bool,
     download_url: String,
@@ -519,6 +529,12 @@ pub async fn book_detail(
         .map(ToOwned::to_owned)
         .collect();
 
+    let annotated = state.annotations.copy_of(book).map(|copy| AnnotatedView {
+        saved_at: format_rfc3339(copy.modified),
+        size: format_bytes(copy.size),
+        original_changed: state.annotations.original_changed(book),
+    });
+
     render_template(BookDetailTemplate {
         base_path: state.config.base_path.clone(),
         active_nav: "library",
@@ -558,6 +574,7 @@ pub async fn book_detail(
         progress,
         progress_percent,
         bookmarks,
+        annotated,
     })
 }
 
@@ -646,7 +663,7 @@ pub async fn reader(
 
     let download_url = format!("{base}/books/{}/download/{}", book.id, preferred.format);
 
-    if state.converter.ready_pdf_path(book).is_some() {
+    if let Some(pdf) = state.readable_pdf(book) {
         let progress = state.state.get_progress(book_id).ok().flatten();
         let initial_page = progress.as_ref().map(|p| p.current_page).unwrap_or(1).max(1);
         let initial_zoom = progress
@@ -667,11 +684,11 @@ pub async fn reader(
         let pdfjs_available = state.config.pdfjs_dir.join("web/viewer.html").is_file();
         let pdfjs_iframe_url = format!(
             "{base}/static/pdfjs/web/viewer.html?file={}#zoom={}",
-            url_encode(&raw_pdf_url),
+            url_encode(&format!("{raw_pdf_url}?v={}", pdf.version)),
             url_encode(&viewer_zoom(&initial_zoom))
         );
 
-        return render_template(ReaderTemplate {
+        let page = render_template(ReaderTemplate {
             base_path: base.clone(),
             book_id: book.id,
             title: book.title.clone(),
@@ -682,11 +699,17 @@ pub async fn reader(
             initial_page,
             initial_zoom,
             raw_pdf_url,
+            pdf_version: pdf.version,
+            pdf_source: state.annotations.source_of(book).unwrap_or_default(),
+            annotated: pdf.annotated,
             pdfjs_iframe_url,
             pdfjs_available,
             download_url,
             bookmarks,
         });
+        // The page names the version of the PDF. The Back button must not bring back an old one, which
+        // would be without the annotations made since.
+        return ([(header::CACHE_CONTROL, "no-store")], page).into_response();
     }
 
     // Trigger on-demand non-PDF -> PDF conversion

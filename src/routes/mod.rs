@@ -1,3 +1,4 @@
+pub mod annotations;
 pub mod api;
 pub mod files;
 pub mod pages;
@@ -9,12 +10,13 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::HeaderValue;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
+use crate::annotations::AnnotatedPdfs;
 use crate::calibre::CatalogStore;
 use crate::config::Config;
 use crate::converter::PdfConverter;
@@ -26,6 +28,7 @@ pub struct AppState {
     pub catalog: CatalogStore,
     pub state: StateStore,
     pub converter: PdfConverter,
+    pub annotations: AnnotatedPdfs,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -43,6 +46,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // `Accept-Ranges`, and PDF.js would have to download a whole book before showing a page.
     let media = Router::new()
         .route("/books/{id}/file.pdf", get(files::stream_pdf))
+        .route("/books/{id}/annotated.pdf", get(files::download_annotated))
         .route("/books/{id}/cover", get(files::serve_cover))
         .route("/books/{id}/download/{format}", get(files::download_original));
 
@@ -66,6 +70,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .post(api::put_progress),
         )
         .route("/api/books/{id}/finished", post(api::toggle_finished))
+        .route(
+            "/api/books/{id}/annotated.pdf",
+            put(annotations::save).delete(annotations::discard),
+        )
+        .route("/api/books/{id}/pdf-version", get(annotations::version))
         .route(
             "/api/books/{id}/bookmarks",
             get(api::list_bookmarks).post(api::add_bookmark),
@@ -164,7 +173,8 @@ mod tests {
                 let link = rest.split(['"', '#']).next().unwrap();
                 let link = link.replace("&amp;", "&");
                 if let Some((_, book)) = link.split_once("viewer.html?file=") {
-                    links.push(book.replace("%2F", "/"));
+                    let book = book.replace("%2F", "/").replace("%3F", "?");
+                    links.push(book.replace("%3D", "="));
                 }
                 links.push(link);
             }

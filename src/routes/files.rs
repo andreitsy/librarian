@@ -1,20 +1,29 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
 use tower_http::services::ServeFile;
 
 use crate::covers::render_placeholder_svg;
 use crate::routes::AppState;
 use crate::time_util::url_encode;
 
-/// Stream native PDF or cached converted PDF with full RFC 7233 `Range` (`206 Partial Content`) support.
+#[derive(Deserialize)]
+pub struct PdfQuery {
+    /// The version that the reader expects.
+    v: Option<String>,
+}
+
+/// Stream the annotated copy, the native PDF or the cached conversion of a book, with full RFC 7233
+/// `Range` (`206 Partial Content`) support.
 pub async fn stream_pdf(
     State(state): State<Arc<AppState>>,
     Path(book_id): Path<i64>,
+    Query(query): Query<PdfQuery>,
     req: Request<Body>,
 ) -> Response {
     let snap = state.catalog.snapshot();
@@ -22,7 +31,7 @@ pub async fn stream_pdf(
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
     };
 
-    let Some(pdf_path) = state.converter.ready_pdf_path(book) else {
+    let Some(pdf) = state.readable_pdf(book) else {
         return (
             StatusCode::CONFLICT,
             "PDF is not ready yet; open /read/{id} to trigger conversion",
@@ -31,18 +40,57 @@ pub async fn stream_pdf(
     };
 
     let filename = format!("{}.pdf", sanitize_filename(&book.title, book.id));
-    match ServeFile::new(&pdf_path).try_call(req).await {
+    let mut res = serve_pdf(&pdf.path, "inline", &filename, req).await;
+
+    // The PDF changes when annotations are saved. An address that names a version always means the
+    // same content, any other has to be checked again each time.
+    let same_forever = query.v == Some(pdf.version) && res.status().is_success();
+    let cache = if same_forever {
+        "private, max-age=31536000, immutable"
+    } else {
+        "private, no-cache"
+    };
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache));
+    res
+}
+
+pub async fn download_annotated(
+    State(state): State<Arc<AppState>>,
+    Path(book_id): Path<i64>,
+    req: Request<Body>,
+) -> Response {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    let Some(pdf) = state.annotations.copy_of(book) else {
+        return (StatusCode::NOT_FOUND, "This book has no annotations").into_response();
+    };
+    let title = sanitize_filename(&book.title, book.id);
+    serve_pdf(
+        &pdf.path,
+        "attachment",
+        &format!("{title} (annotated).pdf"),
+        req,
+    )
+    .await
+}
+
+async fn serve_pdf(
+    path: &std::path::Path,
+    disposition: &str,
+    filename: &str,
+    req: Request<Body>,
+) -> Response {
+    match ServeFile::new(path).try_call(req).await {
         Ok(res) => {
             let mut res = res.into_response();
             res.headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
-            if let Some(cd) = content_disposition("inline", &filename) {
+            if let Some(cd) = content_disposition(disposition, filename) {
                 res.headers_mut().insert(CONTENT_DISPOSITION, cd);
             }
-            res.headers_mut().insert(
-                CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=3600"),
-            );
             res
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to stream PDF").into_response(),

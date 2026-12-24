@@ -13,6 +13,7 @@ use axum::Router;
 use rusqlite::Connection;
 use tower::ServiceExt;
 
+use crate::annotations::AnnotatedPdfs;
 use crate::calibre::CatalogStore;
 use crate::config::{CliAction, Config};
 use crate::converter::PdfConverter;
@@ -79,6 +80,16 @@ impl Drop for TestDir {
     }
 }
 
+/// The names of the files in a folder, sorted. None if there is no such folder.
+pub fn names_in(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten();
+    let mut names: Vec<_> = entries
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
 pub struct TestApp {
     pub dir: TestDir,
     pub state: Arc<AppState>,
@@ -94,6 +105,10 @@ pub struct TestResponse {
 impl TestResponse {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body).unwrap()
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -143,6 +158,11 @@ impl TestApp {
         let state = Arc::new(AppState {
             catalog: CatalogStore::new(config.metadata_db.clone(), config.catalog_refresh_secs),
             converter: PdfConverter::new(config.clone(), state_store.clone()),
+            annotations: AnnotatedPdfs::new(
+                &config.data_dir,
+                &config.calibre_dir,
+                state_store.clone(),
+            ),
             state: state_store,
             config,
         });

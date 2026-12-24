@@ -122,6 +122,26 @@
             </div>
         </div>
 
+        {% match annotated %}
+        {% when Some with (copy) %}
+        <div class="detail-block">
+            <h2>Annotations</h2>
+            <p>Saved in a copy of the book on <time datetime="{{ copy.saved_at }}">{{ copy.saved_at }}</time>. The original file is unchanged.</p>
+            {% if copy.original_changed %}
+            <p class="note-warning">The original has been replaced since you started annotating it. The reader keeps showing your annotated copy. To read the new version, discard the annotations.</p>
+            {% endif %}
+            <div class="btn-row">
+                <a class="btn btn-ghost btn-sm" href="{{ base_path }}/books/{{ id }}/annotated.pdf">Download Annotated PDF ({{ copy.size }})</a>
+                <button type="button"
+                        class="btn btn-ghost btn-sm"
+                        hx-delete="{{ base_path }}/api/books/{{ id }}/annotated.pdf"
+                        hx-confirm="Discard everything highlighted, written and drawn in this book? This cannot be undone."
+                        hx-target="closest .detail-block"
+                        hx-swap="delete">Discard Annotations</button>
+            </div>
+        </div>
+        {% when None %}{% endmatch %}
+
         {% if !bookmarks.is_empty() %}
         <div class="detail-block">
             <h2>Bookmarks ({{ bookmarks.len() }})</h2>

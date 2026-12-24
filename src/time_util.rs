@@ -2,7 +2,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Return current UTC timestamp formatted as RFC3339 (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn now_rfc3339() -> String {
-    let secs = SystemTime::now()
+    format_rfc3339(SystemTime::now())
+}
+
+pub fn format_rfc3339(time: SystemTime) -> String {
+    let secs = time
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
