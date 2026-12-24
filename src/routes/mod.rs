@@ -33,12 +33,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let static_dir = state.config.static_dir.clone();
     let pdfjs_dir = state.config.pdfjs_dir.clone();
 
-    let pdfjs_service = Router::new()
-        .fallback_service(ServeDir::new(pdfjs_dir))
-        .layer(middleware::from_fn(fix_static_headers));
-
-    let static_service = Router::new()
-        .fallback_service(ServeDir::new(static_dir))
+    // PDF.js has its own route, so that PDFJS_DIR can point anywhere.
+    let static_files = Router::new()
+        .nest_service("/static/pdfjs", ServeDir::new(pdfjs_dir))
+        .nest_service("/static", ServeDir::new(static_dir))
         .layer(middleware::from_fn(fix_static_headers));
 
     // Books are sent exactly as stored. Compressing them would drop `Content-Length` and
@@ -74,22 +72,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/bookmarks/{bookmark_id}", delete(api::delete_bookmark))
         .route("/api/books/{id}/favorite", post(api::toggle_favorite))
-        // Static assets (PDF.js mounted before /static so PDFJS_DIR can point anywhere)
-        .nest("/static/pdfjs", pdfjs_service)
-        .nest("/static", static_service)
-        .layer(CompressionLayer::new())
-        .merge(media)
-        .with_state(state);
+        .merge(static_files);
 
     let app = if base_path.is_empty() {
-        routes
+        routes.layer(CompressionLayer::new()).merge(media)
     } else {
+        // Nesting serves the home page at `/prefix` only, but links to it end in a slash.
         Router::new()
             .route("/healthz", get(api::healthz))
+            .route(&format!("{base_path}/"), get(pages::home))
             .nest(&base_path, routes)
+            .layer(CompressionLayer::new())
+            .nest(&base_path, media)
     };
 
-    app.layer(TraceLayer::new_for_http())
+    app.with_state(state).layer(TraceLayer::new_for_http())
 }
 
 /// Ensure `.mjs` files always carry `text/javascript; charset=utf-8` for Mozilla PDF.js ES modules,
@@ -156,6 +153,47 @@ mod tests {
         let app = TestApp::new(&[("BASE_PATH", "/library")]);
         for uri in ["/healthz", "/library/healthz", "/library", "/library/books"] {
             assert_eq!(app.get(uri).await.status, StatusCode::OK, "GET {uri}");
+        }
+    }
+
+    /// Every local address on a page, including those of scripts, images and HTMX requests.
+    fn links(html: &str) -> Vec<String> {
+        let mut links = Vec::new();
+        for attribute in ["href=\"", "src=\"", "hx-get=\"", "action=\""] {
+            for rest in html.split(attribute).skip(1) {
+                let link = rest.split(['"', '#']).next().unwrap();
+                let link = link.replace("&amp;", "&");
+                if let Some((_, book)) = link.split_once("viewer.html?file=") {
+                    links.push(book.replace("%2F", "/"));
+                }
+                links.push(link);
+            }
+        }
+        links
+    }
+
+    #[tokio::test]
+    async fn every_link_on_every_page_works() {
+        for base in ["", "/library"] {
+            let app = TestApp::new(&[("BASE_PATH", base)]);
+            let mut found = vec![format!("{base}/")];
+            let mut next = 0;
+            while let Some(uri) = found.get(next).cloned() {
+                next += 1;
+                let res = app.get(&uri).await;
+                assert_eq!(res.status, StatusCode::OK, "GET {uri}");
+                if res.header("content-type") == Some("text/html; charset=utf-8") {
+                    for link in links(&res.text()) {
+                        if !found.contains(&link) {
+                            found.push(link);
+                        }
+                    }
+                }
+            }
+            for page in ["/tags", "/read/1", "/books/1/file.pdf", "/read/2/status"] {
+                let uri = format!("{base}{page}");
+                assert!(found.contains(&uri), "no link to {uri}");
+            }
         }
     }
 

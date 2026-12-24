@@ -70,7 +70,7 @@ In Docker, some variable names mean different things on each side. In `.env`, `C
 ### Routing and assets
 
 - With `BASE_PATH` set, all routes nest under it; `/healthz` is also kept at the root for the container healthcheck. Templates must prefix every URL with `{{ base_path }}`, which is either empty or `/prefix` with no trailing slash.
-- Link to the home page as `{{ base_path }}`, or `/` when it is empty. With `BASE_PATH=/books`, `/books/` returns 404.
+- The home page answers at both `/prefix` and `/prefix/`, so link to it as `{{ base_path }}/`, which also works without a prefix. The test `every_link_on_every_page_works` follows every link in both modes.
 - Askama templates are compiled into the binary, so edits need a rebuild. `static/` is read from disk at runtime.
 - The Dockerfile's builder stage copies only `Cargo.*`, `src/` and `templates/`. Any other compile-time input, such as SQL pulled in with `include_str!`, needs its own `COPY`.
 
