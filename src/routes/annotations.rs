@@ -436,7 +436,7 @@ mod tests {
     #[tokio::test]
     async fn browsers_never_show_an_outdated_pdf() {
         let app = TestApp::new(&[]);
-        let mut reader = app.open(1).await;
+        let reader = app.open(1).await;
         let cached = async |uri: &str| {
             let res = app.get(uri).await;
             res.header("cache-control").unwrap().to_owned()
@@ -446,7 +446,37 @@ mod tests {
         assert_eq!(cached("/books/1/file.pdf").await, "private, no-cache");
         assert_eq!(cached("/read/1").await, "no-store");
 
+        write_original(&app, b"%PDF-1.7 second edition");
+        assert_eq!(app.get(&versioned).await.status, StatusCode::GONE);
+        assert_eq!(cached(&versioned).await, "no-store");
+    }
+
+    #[tokio::test]
+    async fn never_sends_parts_of_different_versions() {
+        let app = TestApp::new(&[]);
+        let part = async |version: &str| {
+            let req = Request::get(format!("/books/1/file.pdf?v={version}"));
+            let req = req.header("range", "bytes=20-29").body(Body::empty());
+            let res = app.send(req.unwrap()).await;
+            (res.status, res.body)
+        };
+        let sent = (StatusCode::PARTIAL_CONTENT, SAMPLE_PDF[20..30].to_vec());
+
+        let mut reader = app.open(1).await;
+        let original = reader.version.clone();
+        assert_eq!(part(&original).await, sent);
+        // Someone may still be loading the original.
+        reader.save(LATE).await;
+        assert_eq!(part(&original).await, sent);
+
+        let first = reader.version.clone();
+        assert_eq!(part(&first).await, sent);
         reader.save(NOTE).await;
-        assert_eq!(cached(&versioned).await, "private, no-cache");
+        assert_eq!(part(&first).await.0, StatusCode::GONE);
+        assert_eq!(part(&reader.version).await, sent);
+
+        write_original(&app, b"%PDF-1.7 a second edition of these notes\n%%EOF\n");
+        assert_eq!(part(&original).await.0, StatusCode::GONE);
+        assert_eq!(part(&reader.version).await, sent);
     }
 }

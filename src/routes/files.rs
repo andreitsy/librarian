@@ -14,7 +14,7 @@ use crate::time_util::url_encode;
 
 #[derive(Deserialize)]
 pub struct PdfQuery {
-    /// The version that the reader expects.
+    /// The version that the reader has opened.
     v: Option<String>,
 }
 
@@ -31,12 +31,21 @@ pub async fn stream_pdf(
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
     };
 
-    let Some(pdf) = state.readable_pdf(book) else {
-        return (
+    // The reader loads a book in parts, and parts of different versions don't make a PDF.
+    let (pdf, status, message) = match &query.v {
+        Some(version) => (
+            state.pdf_with_version(book, version),
+            StatusCode::GONE,
+            "This version of the PDF is no longer there",
+        ),
+        None => (
+            state.readable_pdf(book),
             StatusCode::CONFLICT,
             "PDF is not ready yet; open /read/{id} to trigger conversion",
-        )
-            .into_response();
+        ),
+    };
+    let Some(pdf) = pdf else {
+        return (status, [(CACHE_CONTROL, "no-store")], message).into_response();
     };
 
     let filename = format!("{}.pdf", sanitize_filename(&book.title, book.id));
@@ -44,8 +53,7 @@ pub async fn stream_pdf(
 
     // The PDF changes when annotations are saved. An address that names a version always means the
     // same content, any other has to be checked again each time.
-    let same_forever = query.v == Some(pdf.version) && res.status().is_success();
-    let cache = if same_forever {
+    let cache = if query.v.is_some() && res.status().is_success() {
         "private, max-age=31536000, immutable"
     } else {
         "private, no-cache"

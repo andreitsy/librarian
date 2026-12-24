@@ -140,7 +140,8 @@ Highlights, text, drawings and images added in the reader are saved into a copy 
 - **Versions**: An upload names the version of the PDF it is based on (modification time and size). If another tab or device has saved in the meantime, or the book's own file was replaced, the server answers `409` and the reader asks which version to keep. If the book was only converted again, the reader uploads its whole PDF without asking. The answer to a save can get lost, so uploads also carry a random name for the tab and a number: the tab that saved last may go on from there.
 - **Several devices**: When the reader is shown again, gets the focus or is back online, it checks whether there is a newer version, and loads that if nothing is unsaved.
 - **Safety**: The new copy is written to a temporary file, checked, flushed to disk and renamed over the old one.
-- **Caching**: The reader opens `file.pdf?v={version}`, which browsers may keep for good. Without the right `v`, they have to ask every time.
+- **Caching**: The reader opens `file.pdf?v={version}`. That address gives exactly this version or `410 Gone`, so parts of two versions never mix and browsers may keep it for good. Without `v`, they have to ask every time.
+- **Changed while loading**: If a book is replaced before the reader has all of it, the reader opens the new version. With unsaved annotations, it says first that they can't be saved.
 - **Going back**: When the last annotation is removed, so is the copy. "Discard" on the book's page removes both at once. If the original has been replaced since, that page says so.
 
 ---
@@ -196,7 +197,7 @@ Requests that would change something are refused if they come from another websi
 
 | Method & Path | Description |
 | --- | --- |
-| `GET /books/{id}/file.pdf` | Full RFC 7233 `Range` (`206 Partial Content`, `Accept-Ranges: bytes`, `Last-Modified`) async file streaming (`tower_http::services::ServeFile`), never compressed. PDF.js shows the first page without downloading an entire 100 MB textbook upfront. |
+| `GET /books/{id}/file.pdf` | The PDF that the book opens with, or the version `v`. Full RFC 7233 `Range` (`206 Partial Content`, `Accept-Ranges: bytes`, `Last-Modified`) async file streaming (`tower_http::services::ServeFile`), never compressed. PDF.js shows the first page without downloading an entire 100 MB textbook upfront. |
 | `GET /books/{id}/annotated.pdf` | Downloads the annotated copy as "Title (annotated).pdf" |
 | `GET /books/{id}/cover` | Serves Calibre `cover.jpg`, `{id}.jpg` from `COVER_CACHE_DIR`, both with `Cache-Control: public, max-age=86400`, or a crisp deterministic SVG book cover if none exists. That one shows the title and authors, so browsers ask for it every time. |
 | `GET /books/{id}/download/{fmt}` | Downloads original file (`PDF`, `DJVU`, `EPUB`, `FB2`, `MOBI`, `DOC`, `PS`) with clean filename. |

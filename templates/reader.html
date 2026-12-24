@@ -68,7 +68,8 @@
 
     <main class="reader-stage">
         <div id="conflict-notice" class="reader-notice" role="alert" hidden>
-            <span>This book was changed or annotated somewhere else after you opened it here.</span>
+            <span>This book was changed or annotated somewhere else after you opened it here.
+                <span id="conflict-incomplete" hidden>It was not completely loaded at that time, so your annotations can't be saved.</span></span>
             <button type="button" id="conflict-reload" class="btn btn-ghost btn-xs">Open that version, drop my changes</button>
             <button type="button" id="conflict-keep" class="btn btn-ghost btn-xs">Keep mine, replace that version</button>
         </div>

@@ -53,6 +53,14 @@ impl AppState {
             .or_else(|| self.original_pdf(book))
     }
 
+    /// The PDF of a book that has this version, if it is still there. A reader may still be loading
+    /// the original when another one has already annotated the book.
+    pub fn pdf_with_version(&self, book: &Book, version: &str) -> Option<ReadablePdf> {
+        let copy = self.annotations.copy_of(book);
+        copy.filter(|pdf| pdf.version == version)
+            .or_else(|| self.original_pdf(book).filter(|pdf| pdf.version == version))
+    }
+
     /// The book itself or its conversion, without the annotations made in Librarian.
     pub fn original_pdf(&self, book: &Book) -> Option<ReadablePdf> {
         let source = self.annotations.source_of(book)?;

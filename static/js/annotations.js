@@ -6,6 +6,7 @@
     const shell = document.getElementById("reader-shell");
     const button = document.getElementById("save-btn");
     const conflict = document.getElementById("conflict-notice");
+    const keepButton = document.getElementById("conflict-keep");
     if (!shell || !button || !conflict) return;
 
     const CHECK_EVERY_MS = 1500;
@@ -30,7 +31,20 @@
     let nextSaveAt = 0;
     let failure = "";
     let otherVersion = null; // set while the user has to decide between two versions
+    let incomplete = false; // whether the rest of the book can't be loaded any more
     let askForVersionAt = Infinity; // when to check whether the server has a newer version
+
+    // The server has lost the opened version before all of it was loaded.
+    const loadingFailed = new Promise((_, reject) => {
+        const error = new Error("the book was changed before all of it was loaded");
+        document.addEventListener("bookgone", () => reject(error));
+    });
+    loadingFailed.catch(() => {
+        incomplete = true;
+        keepButton.hidden = true;
+        document.getElementById("conflict-incomplete").hidden = false;
+        checkVersion();
+    });
 
     // PDF.js announces itself before it opens the book.
     document.addEventListener("webviewerloaded", (event) => {
@@ -114,7 +128,8 @@
     }
 
     async function upload() {
-        const { length } = await pdf.getDownloadInfo(); // once all of the book is loaded
+        // Once all of the book is loaded
+        const { length } = await Promise.race([pdf.getDownloadInfo(), loadingFailed]);
         const startedAt = performance.now();
         const included = changes();
         const bytes = await pdf.saveDocument();
@@ -161,9 +176,10 @@
 
     function render() {
         const unsaved = hasUnsavedChanges();
-        conflict.hidden = otherVersion === null;
+        const stuck = otherVersion !== null || incomplete;
+        conflict.hidden = otherVersion === null && !(incomplete && unsaved);
         button.hidden = !unsaved && !saving && !annotated;
-        button.disabled = !unsaved || saving !== null || otherVersion !== null;
+        button.disabled = !unsaved || saving !== null || stuck;
         button.classList.toggle("btn-primary", unsaved);
         if (saving) button.textContent = "Saving…";
         else if (unsaved) button.textContent = failure ? "Not saved, try again" : "Save";
@@ -174,14 +190,14 @@
     }
 
     setInterval(() => {
+        reloadIfOutdated();
         if (!isBookOpen() || saving) return;
         const current = changes();
         const settled = current === seenChanges;
         seenChanges = current;
         const due = settled && current !== savedChanges && Date.now() >= nextSaveAt;
-        if (due && otherVersion === null) save();
+        if (due && otherVersion === null && !incomplete) save();
         else render();
-        reloadIfOutdated();
     }, CHECK_EVERY_MS);
 
     function saveOnShortcut(event) {
@@ -195,14 +211,19 @@
 
     /** Open the version that the server has now, on the same page. */
     function reload() {
-        pdf.annotationStorage.resetModified(); // or PDF.js asks whether to leave the page
-        pdf = null;
-        window.history.replaceState(null, "", `#page=${app.page}`);
+        if (pdf) {
+            pdf.annotationStorage.resetModified(); // or PDF.js asks whether to leave the page
+            pdf = null;
+            window.history.replaceState(null, "", `#page=${app.page}`);
+        }
         window.location.reload();
     }
 
     function canReload() {
-        return isBookOpen() && !saving && !hasUnsavedChanges() && !window.hasUnsavedNotes();
+        // The viewer can't even open the book if the wrong parts are missing.
+        const isLost = incomplete && !app.pdfDocument;
+        const inUse = saving || hasUnsavedChanges() || window.hasUnsavedNotes();
+        return (isBookOpen() || isLost) && !inUse;
     }
 
     async function reloadIfOutdated() {
@@ -213,7 +234,8 @@
             .catch(() => null);
         // A phone that wakes up isn't connected at once.
         if (!current) askForVersionAt = Date.now() + ASK_AGAIN_AFTER_MS;
-        else if (current.version && current.version !== version && canReload()) reload();
+        // Without a version, the book has to be converted again. That can wait if it is all here.
+        else if (current.version !== version && (current.version || incomplete) && canReload()) reload();
     }
 
     /** Another device may have annotated the book while this page was not in use. */
@@ -226,7 +248,7 @@
     window.addEventListener("keydown", saveOnShortcut, true);
 
     document.getElementById("conflict-reload").addEventListener("click", reload);
-    document.getElementById("conflict-keep").addEventListener("click", () => {
+    keepButton.addEventListener("click", () => {
         version = otherVersion;
         savedChanges = null; // that version has none of them
         needsWholeFile = true;
