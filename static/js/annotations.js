@@ -10,6 +10,7 @@
 
     const CHECK_EVERY_MS = 1500;
     const RETRY_AFTER_MS = 15000;
+    const MAX_PAUSE_MS = 60000;
     const ASK_AGAIN_AFTER_MS = 5000;
     const bookApi = `${shell.dataset.basePath}/api/books/${shell.dataset.bookId}`;
     const tab = String(Math.random()); // so that the server knows this tab's own saves
@@ -113,12 +114,13 @@
     }
 
     async function upload() {
+        const { length } = await pdf.getDownloadInfo(); // once all of the book is loaded
         const startedAt = performance.now();
         const included = changes();
         const bytes = await pdf.saveDocument();
         // PDF.js keeps the file as it was opened and adds the changes at its end. Send only those, if
         // the server has the rest.
-        const offset = needsWholeFile ? 0 : (await pdf.getDownloadInfo()).length;
+        const offset = needsWholeFile ? 0 : length;
         const query = new URLSearchParams({
             base: version,
             offset,
@@ -153,7 +155,8 @@
         savedChanges = included;
         needsWholeFile = false;
         // Very large books take a while, so save them less often.
-        nextSaveAt = Date.now() + 10 * (performance.now() - startedAt);
+        const pause = 10 * (performance.now() - startedAt);
+        nextSaveAt = Date.now() + Math.min(pause, MAX_PAUSE_MS);
     }
 
     function render() {

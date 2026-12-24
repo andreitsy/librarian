@@ -136,6 +136,7 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 Highlights, text, drawings and images added in the reader are saved into a copy of the PDF, `/data/annotated/{id}.pdf`. The library and `pdf-cache/` stay as they are. While a copy exists, `/books/{id}/file.pdf` serves it.
 
 - **Saving** (`static/js/annotations.js`): PDF.js returns the file as it was opened, followed by a section with the changes. Only that section is uploaded, so annotating a 270 MB book sends a few kilobytes. This happens shortly after a change, on `Ctrl+S`, with the Save button, and when the tab is hidden. A drawing in progress waits until it is finished or saved explicitly.
+- **Loading** (`static/js/loading.js`): PDF.js needs the whole book for a save, but never repeats a failed request. So the viewer's `fetch` is wrapped: when the connection is lost, it goes on where the answer broke off as soon as the server can be reached again.
 - **Versions**: An upload names the version of the PDF it is based on (modification time and size). If another tab or device has saved in the meantime, or the book's own file was replaced, the server answers `409` and the reader asks which version to keep. If the book was only converted again, the reader uploads its whole PDF without asking. The answer to a save can get lost, so uploads also carry a random name for the tab and a number: the tab that saved last may go on from there.
 - **Several devices**: When the reader is shown again, gets the focus or is back online, it checks whether there is a newer version, and loads that if nothing is unsaved.
 - **Safety**: The new copy is written to a temporary file, checked, flushed to disk and renamed over the old one.
@@ -270,6 +271,7 @@ librarian/
     ├── css/app.css         # Clean responsive dark/light bookshelf & reader chrome
     ├── js/htmx.min.js      # Vendored HTMX (no external CDN dependency on tailnet/offline)
     ├── js/reader.js        # PDF.js eventBus integration (resume page, auto-save progress, bookmarks, dark mode)
+    ├── js/loading.js       # Keeps a book loading after the connection was lost
     ├── js/annotations.js   # Saves what is highlighted, written and drawn in PDF.js
     ├── js/notes.js         # Warns before unsaved notes are lost
     ├── js/local-time.js    # Shows times in the reader's time zone
