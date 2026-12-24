@@ -286,7 +286,7 @@ librarian/
 All settings are resolved in strict precedence order:
 1. **CLI flags** (`librarian --calibre-dir ... --port ...` and `./start.sh --calibre-dir ... --port ...`)
 2. **Environment variables** (`CALIBRE_DIR`, `DATA_DIR`, `PDF_CACHE_DIR`, `COVER_CACHE_DIR`, `STATE_DB_PATH`, `STATIC_DIR`, `PDFJS_DIR`, `BIND_HOST`, `PORT`, `LIBRARIAN_BIND_IP`, `LIBRARIAN_PORT`, `BASE_PATH`, `USE_TAILSCALE`, `TAILSCALE_PORT`, `DDJVU_BIN`, `MUTOOL_BIN`, `PS2PDF_BIN`, etc.)
-3. **`.env` file** (`--env-file` or `./.env`, loaded by `start.sh`, `stop.sh` and Docker Compose without clobbering existing environment variables; the binary itself does not read it)
+3. **`.env` file** (`--env-file`, otherwise `./.env`, otherwise `~/.config/librarian/.env`), loaded by `start.sh` and `stop.sh` without clobbering existing environment variables. Docker Compose on its own only reads `./.env`, and the binary reads none
 4. **Portable defaults** (`./calibre`, `./data`, `127.0.0.1:8085` on host / `0.0.0.0:8080` inside container)
 
 When `BASE_PATH` is set (e.g. `/books`), all application and static routes mount under `BASE_PATH` while `/healthz` remains available at both `/healthz` and `${BASE_PATH}/healthz` so container healthchecks work unchanged.

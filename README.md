@@ -39,7 +39,7 @@ Settings resolve in the following order (highest to lowest):
 
 1. **CLI arguments** (both `./start.sh --port ... --calibre-dir ...` and `librarian --port ... --calibre-dir ...`)
 2. **Caller environment variables** (`CALIBRE_DIR=/books LIBRARIAN_PORT=9000 ./start.sh`)
-3. **`.env` file** (copied from `.env.example`, or custom `--env-file <path>`). `start.sh`, `stop.sh` and Docker Compose read it; the `librarian` binary itself does not.
+3. **`.env` file** (a copy of `.env.example`). `start.sh` and `stop.sh` read the one given with `--env-file <path>`, otherwise `./.env`, otherwise `~/.config/librarian/.env`, which keeps your settings out of the checkout. Docker Compose on its own only reads `./.env`, and the `librarian` binary reads none.
 4. **Built-in portable defaults**
 
 ### Key Parameters (`.env`)
@@ -75,8 +75,9 @@ Settings resolve in the following order (highest to lowest):
 ### Docker (via `.env`)
 
 ```bash
-cp .env.example .env
-# Edit CALIBRE_DIR, LIBRARIAN_PORT, etc. in .env
+mkdir -p ~/.config/librarian
+cp .env.example ~/.config/librarian/.env
+# Edit CALIBRE_DIR, LIBRARIAN_PORT, etc. in that file
 ./start.sh
 ```
 

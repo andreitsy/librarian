@@ -4,14 +4,18 @@
 # Precedence (highest to lowest):
 #   1. CLI flags (--calibre-dir, --data-dir, --port, --bind-ip, ...)
 #   2. Caller environment variables (CALIBRE_DIR=... LIBRARIAN_PORT=... ./start.sh)
-#   3. .env file (or --env-file <path>)
+#   3. .env file: the one given with --env-file, else ./.env, else ~/.config/librarian/.env
 #   4. Built-in defaults
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 cd "$PROJECT_DIR"
 
-ENV_FILE="${ENV_FILE:-$PROJECT_DIR/.env}"
+if [[ -z "${ENV_FILE:-}" ]]; then
+    ENV_FILE="$PROJECT_DIR/.env"
+    # Settings can also be kept outside the checkout.
+    [[ -f "$ENV_FILE" ]] || ENV_FILE="${XDG_CONFIG_HOME:-${HOME:-}/.config}/librarian/.env"
+fi
 BUILD_FLAG="--build"
 
 usage() {
@@ -19,7 +23,7 @@ usage() {
 Usage: ./start.sh [OPTIONS]
 
 Options:
-  --env-file <FILE>         Path to .env file (default: ./.env)
+  --env-file <FILE>         Path to .env file (default: ./.env, or else ~/.config/librarian/.env)
   --calibre-dir <DIR>       Host Calibre library directory (mounted :ro)
   --data-dir <DIR>          Host writable data directory
   --pdf-cache-dir <DIR>     Host converted PDF cache directory

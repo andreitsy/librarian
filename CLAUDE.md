@@ -15,7 +15,7 @@ Milestones 1–3 are implemented:
 - Editable metadata, laid over Calibre's (`src/metadata.rs`, `src/routes/metadata.rs`).
 - `scripts/fetch-pdfjs.sh` downloads Mozilla PDF.js for native runs; `Dockerfile` bundles it automatically.
 
-Note on configuration: the Rust binary reads CLI flags and environment variables (not `.env` directly); `start.sh`, `stop.sh`, and Docker Compose load `.env`. Run natively without flags, the binary listens on `0.0.0.0:8080`.
+Note on configuration: the Rust binary reads CLI flags and environment variables (not `.env` directly); `start.sh` and `stop.sh` load `.env` from the checkout, or else from `~/.config/librarian/`. Docker Compose on its own only reads the one in the checkout. Run natively without flags, the binary listens on `0.0.0.0:8080`.
 
 ## Commands
 
@@ -85,4 +85,4 @@ In Docker, some variable names mean different things on each side. In `.env`, `C
 ### Contracts outside this code
 
 - External dashboards/monitors rely on the container name `librarian`, `/healthz`, and the `/api/status` JSON, especially `calibre_readable`. Treat these as a stable interface.
-- Keep duplicated values in sync: the `PDFJS_VERSION` default (Dockerfile, `docker-compose.yml`, `.env.example`, `scripts/fetch-pdfjs.sh`) and the `load_env_defaults` function (`start.sh`, `stop.sh`).
+- Keep duplicated values in sync: the `PDFJS_VERSION` default (Dockerfile, `docker-compose.yml`, `.env.example`, `scripts/fetch-pdfjs.sh`) and, in `start.sh` and `stop.sh`, the lookup of `.env` and the `load_env_defaults` function.

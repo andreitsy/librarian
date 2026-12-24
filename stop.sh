@@ -5,7 +5,11 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 cd "$PROJECT_DIR"
 
-ENV_FILE="${ENV_FILE:-$PROJECT_DIR/.env}"
+if [[ -z "${ENV_FILE:-}" ]]; then
+    ENV_FILE="$PROJECT_DIR/.env"
+    # Settings can also be kept outside the checkout.
+    [[ -f "$ENV_FILE" ]] || ENV_FILE="${XDG_CONFIG_HOME:-${HOME:-}/.config}/librarian/.env"
+fi
 CLI_PORT=""
 CLI_TAILSCALE_PORT=""
 CLI_USE_TAILSCALE=""
