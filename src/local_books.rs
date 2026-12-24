@@ -16,7 +16,7 @@ use crate::calibre::{Book, BookFormat, CatalogStore};
 use crate::metadata;
 use crate::routes::files::sanitize_filename;
 use crate::state::{LocalBookFormatRecord, LocalBookRecord, StateStore};
-use crate::temp_files::TempPath;
+use crate::temp_files::{remove_leftovers, TempPath};
 use crate::time_util::now_rfc3339;
 
 /// Minimum ID allocated for Librarian-managed local books so they stay well clear of Calibre IDs.
@@ -40,6 +40,11 @@ pub struct NewLocalBook {
 
 pub fn books_root(data_dir: &Path) -> PathBuf {
     data_dir.join("books")
+}
+
+/// Remove what was left when Librarian was stopped while a book was uploaded or copied.
+pub fn remove_interrupted_uploads(data_dir: &Path) {
+    remove_leftovers(&books_root(data_dir));
 }
 
 pub fn book_dir(data_dir: &Path, book_id: i64) -> PathBuf {
@@ -463,7 +468,7 @@ fn generate_local_uuid(book_id: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestApp, TestDir, SAMPLE_PDF};
+    use crate::test_support::{names_in, TestApp, TestDir, SAMPLE_PDF};
 
     #[tokio::test]
     async fn local_book_lifecycle_and_readonly_calibre_protection() {
@@ -603,6 +608,21 @@ mod tests {
         let newest = books[0].0.clone();
         assert!(state.delete_local_book(newest.id, &newest.uuid).unwrap());
         assert_eq!(state.reserve_local_book_id(0).unwrap(), newest.id + 1);
+    }
+
+    #[test]
+    fn a_start_removes_interrupted_uploads_but_no_books() {
+        let dir = TestDir::new();
+        let root = books_root(&dir);
+        std::fs::create_dir_all(book_dir(&dir, 1_000_000)).unwrap();
+        std::fs::write(book_dir(&dir, 1_000_000).join("a.pdf"), SAMPLE_PDF).unwrap();
+        let upload = TempPath::new_in(&root).unwrap();
+        std::fs::write(&*upload, b"%PDF-").unwrap();
+        std::mem::forget(upload);
+
+        remove_interrupted_uploads(&dir);
+        assert_eq!(names_in(&root), ["1000000"]);
+        assert_eq!(names_in(&book_dir(&dir, 1_000_000)), ["a.pdf"]);
     }
 
     #[test]

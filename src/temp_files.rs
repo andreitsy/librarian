@@ -1,11 +1,14 @@
 //! Temporary files that sit next to the place where the finished file goes, so that moving it there
 //! is a single step.
 
+use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
+use std::hash::{BuildHasher, Hasher};
 use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use tracing::warn;
 
@@ -19,9 +22,15 @@ impl TempPath {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(dir)?;
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        Ok(Self(dir.join(format!("{PREFIX}{pid}-{n}"))))
+        Ok(Self(dir.join(format!("{PREFIX}{:016x}-{n}", process_token()))))
     }
+}
+
+/// Tells apart the files of processes that use the same folder. Process IDs can't: Librarian has the
+/// same one after every start of its container.
+fn process_token() -> u64 {
+    static TOKEN: OnceLock<u64> = OnceLock::new();
+    *TOKEN.get_or_init(|| RandomState::new().build_hasher().finish())
 }
 
 impl Deref for TempPath {
