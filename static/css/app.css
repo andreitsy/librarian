@@ -896,6 +896,7 @@ a { color: inherit; text-decoration: none; }
 /* Notes, on the book page and in the reader */
 .note-form { display: flex; flex-direction: column; gap: 0.45rem; }
 .note-form .btn-row { justify-content: space-between; }
+.note-form.htmx-request { opacity: 0.6; }
 
 .note-form textarea,
 .note-form input[name="page"],

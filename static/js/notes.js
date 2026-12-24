@@ -12,6 +12,14 @@
         if (window.hasUnsavedNotes()) event.preventDefault();
     });
 
+    // Whatever is typed while a note is being saved would disappear when the answer arrives.
+    function setReadOnly(event, readOnly) {
+        if (!event.target.matches(".note-form")) return;
+        for (const field of event.target.elements) field.readOnly = readOnly;
+    }
+    document.addEventListener("htmx:beforeRequest", (e) => setReadOnly(e, true));
+    document.addEventListener("htmx:afterRequest", (e) => setReadOnly(e, false));
+
     function report(event, reason) {
         if (event.target.closest(".note, .note-form")) alert(`The note was not saved. ${reason}`);
     }
