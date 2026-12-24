@@ -23,6 +23,10 @@ use crate::temp_files::TempPath;
 /// large books get a correspondingly larger limit.
 const MAX_UPLOAD_BYTES: u64 = 1 << 30;
 
+/// The limit while a book's conversion is missing, so that its size isn't known. Browsers can't
+/// save larger PDFs (`BROWSER_SAVE_LIMIT_BYTES` in `annotations.js`).
+const MAX_UPLOAD_BYTES_UNKNOWN_BOOK: u64 = 2 << 30;
+
 #[derive(Deserialize)]
 pub struct SaveQuery {
     /// The version of the PDF that the reader has loaded, or saved last. Empty if the server has none
@@ -102,8 +106,7 @@ pub async fn save(
     let mut body = Limited::new(body, limit);
     let saved = save_copy(&state, book, &query, &mut body).await;
     if saved.is_err() {
-        // Browsers miss an answer that comes while they are still sending.
-        while let Some(Ok(_)) = body.frame().await {}
+        read_to_end(&mut body).await;
     }
     match saved {
         Ok(()) => {
@@ -126,9 +129,22 @@ pub async fn save(
     }
 }
 
+/// Browsers miss an answer that comes while they are still sending, so read what is left.
+async fn read_to_end(body: &mut Limited<Body>) {
+    while let Some(frame) = body.frame().await {
+        // Past its limit, `Limited` answers every further part with an error, but still reads it.
+        if frame.is_err_and(|err| !err.is::<LengthLimitError>()) {
+            break;
+        }
+    }
+}
+
 fn upload_limit(state: &AppState, book: &Book) -> usize {
-    let book_size = state.readable_pdf(book).map_or(0, |pdf| pdf.size);
-    let limit = book_size.saturating_add(MAX_UPLOAD_BYTES);
+    let limit = state
+        .readable_pdf(book)
+        .map_or(MAX_UPLOAD_BYTES_UNKNOWN_BOOK, |pdf| {
+            pdf.size.saturating_add(MAX_UPLOAD_BYTES)
+        });
     usize::try_from(limit).unwrap_or(usize::MAX)
 }
 
@@ -138,8 +154,12 @@ async fn save_copy(
     query: &SaveQuery,
     body: &mut Limited<Body>,
 ) -> Result<(), SaveError> {
-    if query.uuid.as_deref() != Some(book.uuid.as_str()) {
-        return Err(SaveError::WrongBook);
+    match &query.uuid {
+        // Not a conflict: a page from before the update would answer that by sending the whole book
+        // again and again.
+        None => return Err(SaveError::Unusable("reload the page, Librarian was updated")),
+        Some(uuid) if *uuid != book.uuid => return Err(SaveError::WrongBook),
+        Some(_) => {}
     }
     let key = (book.id, book.uuid.clone());
 
@@ -213,20 +233,17 @@ async fn save_copy(
             .is_some_and(|pdf| pdf.size == query.offset && pdf.source == source);
     if is_original {
         state.annotations.remove(book)?;
-        last_saves.remove(&key);
     } else {
         state.annotations.replace(book, temp, &source)?;
     }
     if let (Some(tab), Some(pdf)) = (query.tab.clone(), state.readable_pdf(book)) {
-        if !is_original {
-            let (number, version) = (query.number, pdf.version);
-            let save = LastSave {
-                tab,
-                number,
-                version,
-            };
-            last_saves.insert(key, save);
-        }
+        let (number, version) = (query.number, pdf.version);
+        let save = LastSave {
+            tab,
+            number,
+            version,
+        };
+        last_saves.insert(key, save);
     }
     Ok(())
 }
@@ -513,8 +530,9 @@ mod tests {
 
     use axum::body::{Body, Bytes};
     use axum::http::{Request, StatusCode};
-    use http_body_util::{BodyExt, Full};
+    use http_body_util::{BodyExt, Full, Limited};
     use rusqlite::Connection;
+    use tokio::io::AsyncWriteExt;
 
     use crate::test_support::{names_in, TestApp, SAMPLE_PDF};
 
@@ -689,6 +707,48 @@ mod tests {
         assert_eq!(reader.save(b"").await.json()["annotated"], false);
         assert_eq!(reader.version, opened);
         assert_eq!(names_in(&app.dir.join("data/annotated")), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_tab_can_go_on_when_the_answer_to_removing_everything_was_lost() {
+        let app = TestApp::new(&[]);
+        let mut tab = app.open(1).await;
+        let opened = tab.version.clone();
+        tab.save(NOTE).await;
+        let annotated = tab.version.clone();
+        tab.save(b"").await;
+
+        tab.version = annotated;
+        assert_eq!(tab.save(b"").await.status, StatusCode::OK);
+        assert_eq!(tab.version, opened);
+
+        // The first save arrives again, too late: the annotation stays removed.
+        tab.saves_sent = 0;
+        assert_eq!(tab.save(NOTE).await.status, StatusCode::CONFLICT);
+        assert_eq!(pdf(&app, 1).await, SAMPLE_PDF);
+    }
+
+    /// Pages from before saves had a UUID answer a conflict by sending the whole book at once.
+    #[tokio::test]
+    async fn a_page_from_before_the_update_is_not_told_about_a_conflict() {
+        let app = TestApp::new(&[]);
+        let version = app.open(1).await.version;
+        let uri = format!("/api/books/1/annotated.pdf?base={version}&offset=0");
+        let req = Request::put(uri).body(Body::from([SAMPLE_PDF, NOTE].concat()));
+        let refused = app.send(req.unwrap()).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(refused.text().contains("reload the page"));
+        assert_eq!(pdf(&app, 1).await, SAMPLE_PDF);
+    }
+
+    #[tokio::test]
+    async fn an_upload_past_the_limit_is_read_to_its_end() {
+        let (mut browser, upload) = tokio::io::duplex(10);
+        let stream = tokio_util::io::ReaderStream::with_capacity(upload, 10);
+        let mut body = Limited::new(Body::from_stream(stream), 25);
+        let sending = tokio::spawn(async move { browser.write_all(&[0; 1000]).await });
+        super::read_to_end(&mut body).await;
+        assert!(sending.await.unwrap().is_ok(), "all of it was accepted");
     }
 
     #[tokio::test]
