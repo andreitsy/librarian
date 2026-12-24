@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 
@@ -661,7 +661,7 @@ pub async fn reader(
         let raw_pdf_url = format!("{base}/books/{}/file.pdf", book.id);
         let pdfjs_available = state.config.pdfjs_dir.join("web/viewer.html").is_file();
         let pdfjs_iframe_url = format!(
-            "{base}/static/pdfjs/web/viewer.html?file={}#page={initial_page}&zoom={}",
+            "{base}/static/pdfjs/web/viewer.html?file={}#zoom={}",
             url_encode(&raw_pdf_url),
             url_encode(&viewer_zoom(&initial_zoom))
         );
@@ -732,12 +732,12 @@ pub async fn conversion_status(
 
     match current {
         Some(ConversionState::Ready { .. }) => {
-            let mut res = (StatusCode::OK, Html("<p>Ready! Loading PDF viewer…</p>")).into_response();
-            let redirect_target = format!("{base}/read/{book_id}");
-            if let Ok(hv) = HeaderValue::from_str(&redirect_target) {
-                res.headers_mut().insert("HX-Redirect", hv);
-            }
-            res
+            // Reload instead of redirecting, which would drop the `#page=N` of a bookmark link.
+            (
+                [("HX-Refresh", "true")],
+                Html("<p>Ready! Loading PDF viewer…</p>"),
+            )
+                .into_response()
         }
         Some(ConversionState::Queued { source_format }) => render_template(ConversionStatusTemplate {
             base_path: base.clone(),
@@ -804,5 +804,16 @@ mod tests {
                 "saved zoom {saved} should open with {in_url}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn page_reloads_itself_once_the_book_is_converted() {
+        let app = TestApp::new(&[]);
+        assert!(app.get("/read/2").await.text().contains("PS → PDF"));
+
+        // A redirect to /read/2 would drop the #page=N of the bookmark that was opened.
+        app.wait_until_converted(2).await;
+        let reader = app.get("/read/2").await.text();
+        assert!(reader.contains("data-src=\"/static/pdfjs/web/viewer.html?file="));
     }
 }

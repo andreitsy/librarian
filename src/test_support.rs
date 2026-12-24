@@ -5,6 +5,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -172,5 +173,17 @@ impl TestApp {
             .body(Body::from(json.to_owned()))
             .unwrap();
         self.send(req).await
+    }
+
+    /// Poll the status endpoint like the conversion page does, until it asks for a reload.
+    pub async fn wait_until_converted(&self, book_id: i64) {
+        for _ in 0..200 {
+            let status = self.get(&format!("/read/{book_id}/status")).await;
+            if status.header("hx-refresh") == Some("true") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("book {book_id} was not converted");
     }
 }

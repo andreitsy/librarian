@@ -10,7 +10,7 @@
     const initialPageFromServer = Math.max(1, Number(shell.dataset.initialPage || "1"));
     const initialZoom = shell.dataset.initialZoom || "page-width";
 
-    // Allow explicit URL hash (#page=42) to override saved progress (e.g. clicking a bookmark link)
+    // A link such as /read/3#page=12 (a bookmark) takes priority over the saved page.
     const hashMatch = window.location.hash.match(/page=(\d+)/i);
     let currentPage = hashMatch ? Math.max(1, Number(hashMatch[1])) : initialPageFromServer;
     let totalPages = null;
@@ -152,11 +152,9 @@
             };
 
             bus.on("pagesloaded", () => {
-                if (app.pagesCount && app.pagesCount > 0) {
-                    totalPages = app.pagesCount;
-                }
-                if (currentPage > 1 && app.page !== currentPage) {
-                    app.page = Math.min(currentPage, app.pagesCount || currentPage);
+                // The book may have become shorter since the page was saved.
+                if (currentPage > app.pagesCount) {
+                    app.page = app.pagesCount;
                 }
                 syncFromViewer();
             });
@@ -184,9 +182,10 @@
 
     if (frame) {
         frame.addEventListener("load", hookPdfJsFrame);
-        if (frame.contentDocument && frame.contentDocument.readyState === "complete") {
-            hookPdfJsFrame();
-        }
+        // Load the viewer on the right page from the start. A jump afterwards can be undone: the
+        // viewer returns to the page in its own URL while it lays out the document.
+        const src = frame.dataset.src;
+        frame.src = `${src}${src.includes("#") ? "&" : "#"}page=${currentPage}`;
     }
 
     window.addEventListener("pagehide", () => flushProgress(true));
