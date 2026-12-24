@@ -158,6 +158,11 @@
         </div>
         {% endif %}
 
+        <div class="detail-block">
+            <h2>Notes</h2>
+            {% call ui::notes(base_path, id, notes) %}
+        </div>
+
         {% if !identifiers.is_empty() %}
         <div class="detail-block">
             <h2>Identifiers</h2>
@@ -170,4 +175,5 @@
         {% endif %}
     </div>
 </section>
+<script src="{{ base_path }}/static/js/notes.js" defer></script>
 {% endblock %}

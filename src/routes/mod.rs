@@ -1,6 +1,7 @@
 pub mod annotations;
 pub mod api;
 pub mod files;
+pub mod notes;
 pub mod pages;
 
 use std::sync::Arc;
@@ -55,6 +56,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(pages::home))
         .route("/books", get(pages::books_list))
         .route("/books/{id}", get(pages::book_detail))
+        .route("/books/{id}/notes", post(notes::add))
+        .route(
+            "/books/{id}/notes/{note_id}",
+            put(notes::update).delete(notes::delete),
+        )
         .route("/authors", get(pages::browse_authors))
         .route("/tags", get(pages::browse_tags))
         .route("/series", get(pages::browse_series))
@@ -198,6 +204,8 @@ mod tests {
     async fn every_link_on_every_page_works() {
         for base in ["", "/library"] {
             let app = TestApp::new(&[("BASE_PATH", base)]);
+            let notes = format!("{base}/books/1/notes");
+            app.send_form("POST", &notes, "body=x&page=3").await;
             let mut found = vec![format!("{base}/")];
             let mut next = 0;
             while let Some(uri) = found.get(next).cloned() {

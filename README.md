@@ -10,6 +10,7 @@ See [DESIGN.md](DESIGN.md) for the full architecture, database schema, conversio
 - **Read-only Calibre integration**: Mounts your Calibre folder `:ro` and reads `metadata.db` in SQLite immutable/read-only mode (safe with synced folders like Syncthing/Nextcloud/Dropbox; auto-reloads when `metadata.db` changes).
 - **Full Mozilla PDF.js viewer + Native Browser Tab**: Full TOC/outline, text search, thumbnails, two-page book spreads, dark/sepia filter, mobile support, and automatic page-progress saving — plus a 1-click **Raw PDF** link that opens the current page in the browser's own viewer (`<BASE_PATH>/books/{id}/file.pdf#page=N`).
 - **Annotations that leave the library alone**: Highlight, write and draw with the viewer's own tools. Changes are saved as you go (or with `Ctrl+S`) into a copy under `DATA_DIR/annotated`. The book's page lets you download the annotated PDF or go back to the original.
+- **Notes**: Write Markdown notes on a book or on one of its pages, in the reader's sidebar or on the book's page.
 - **Unified PDF reading for all books**: Native HTTP `Range` (`206 Partial Content`) streaming for PDFs, plus on-demand cached conversion to PDF for `DJVU` (`ddjvu`), `EPUB` & `FB2` (`mutool`), and `PS` (`ps2pdf`).
 - **Pure Rust SSR + HTMX**: Single compiled binary (`Axum` + `Askama` + `rusqlite`), zero Node.js/npm build pipeline, and zero external CDN requests.
 

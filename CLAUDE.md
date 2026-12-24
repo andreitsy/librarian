@@ -11,6 +11,7 @@ Milestones 1–3 are implemented:
 - Writable SQLite state store (`src/state.rs`) for reading progress, bookmarks, favorites, and LRU PDF cache tracking.
 - Single-flight on-demand non-PDF → PDF converter (`src/converter.rs`) supporting `DJVU` (`ddjvu`), `EPUB`/`FB2` (`mutool`), and `PS` (`ps2pdf`).
 - Annotations made in the reader, saved into copies of the books (`src/annotations.rs`, `static/js/annotations.js`).
+- Markdown notes on books and pages (`src/routes/notes.rs`, `src/markdown.rs`).
 - `scripts/fetch-pdfjs.sh` downloads Mozilla PDF.js for native runs; `Dockerfile` bundles it automatically.
 
 Note on configuration: the Rust binary reads CLI flags and environment variables (not `.env` directly); `start.sh`, `stop.sh`, and Docker Compose load `.env`. Run natively without flags, the binary listens on `0.0.0.0:8080`.
@@ -42,7 +43,7 @@ cargo fmt                               # also changes unrelated lines: not all 
 ### Overview
 
 - **Catalog** (`src/calibre.rs`): `metadata.db` is loaded into an in-memory `Arc<RwLock<CatalogSnapshot>>` that reloads transparently when the file's `(mtime, size)` changes. While the file can't be read, the last known books stay available and `readable` is false. Search and facet filtering run in memory on the snapshot.
-- **App state** (`src/state.rs`): progress, bookmarks, favorites, and the converted PDF cache index live in Librarian's own SQLite database (`STATE_DB_PATH`, WAL mode).
+- **App state** (`src/state.rs`): progress, bookmarks, notes, favorites, and the converted PDF cache index live in Librarian's own SQLite database (`STATE_DB_PATH`, WAL mode).
 - **Reading & conversion** (`src/routes/files.rs`, `src/converter.rs`): every readable format streams as `/books/{id}/file.pdf` with HTTP Range (`206 Partial Content`) support. Native PDFs stream directly from `CALIBRE_DIR`; `DJVU`, `EPUB`, `FB2`, and `PS` convert on demand into `PDF_CACHE_DIR` with per-book single-flight deduplication, `MAX_CONCURRENT_CONVERSIONS` concurrency limit, atomic temp-file rename, and LRU eviction (`MAX_PDF_CACHE_MIB`).
 - **Annotations** (`src/annotations.rs`, `static/js/annotations.js`): the reader saves into `DATA_DIR/annotated/{id}.pdf`. PDF.js appends its changes to the file, and only that part is uploaded. `AppState::readable_pdf` decides which PDF a book opens with (annotated copy, native PDF or conversion), so use it rather than looking for the file. The PDF's version is part of its URL; that is what lets browsers cache books without ever showing an outdated one.
 
@@ -75,6 +76,8 @@ In Docker, some variable names mean different things on each side. In `.env`, `C
 
 - With `BASE_PATH` set, all routes nest under it; `/healthz` is also kept at the root for the container healthcheck. Templates must prefix every URL with `{{ base_path }}`, which is either empty or `/prefix` with no trailing slash.
 - The home page answers at both `/prefix` and `/prefix/`, so link to it as `{{ base_path }}/`, which also works without a prefix. The test `every_link_on_every_page_works` follows every link in both modes.
+- Parts of a page that HTMX replaces are macros in `templates/macros.html`. The page and the handler that answers the request render the same macro.
+- Requests that change something are refused when they come from another website (`refuse_other_websites`), so handlers need no check of their own. This can't protect `GET`, so a `GET` shouldn't change anything that matters.
 - Askama templates are compiled into the binary, so edits need a rebuild. `static/` is read from disk at runtime.
 - The Dockerfile's builder stage copies only `Cargo.*`, `src/` and `templates/`. Any other compile-time input, such as SQL pulled in with `include_str!`, needs its own `COPY`.
 

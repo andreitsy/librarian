@@ -20,3 +20,65 @@
         title="{% if is_favorite %}Remove from favorites{% else %}Add to favorites{% endif %}"
         aria-label="{% if is_favorite %}Remove from favorites{% else %}Add to favorites{% endif %}">{% if is_favorite %}★{% else %}☆{% endif %}</button>
 {% endmacro %}
+
+{# A form for a new note, and the notes there are. Each one is saved, changed or deleted by itself, so
+   that this doesn't discard what is being typed in another form. #}
+{% macro notes(base_path, book_id, notes) %}
+<form id="new-note"
+      class="note-form"
+      hx-post="{{ base_path }}/books/{{ book_id }}/notes"
+      hx-trigger="submit, keydown[(ctrlKey||metaKey)&&key=='Enter']"
+      hx-target="next .note-list"
+      hx-swap="beforeend"
+      hx-sync="this:drop"
+      hx-on::after-request="if (event.detail.successful) this.reset()">
+    {% call note_fields("", "") %}
+</form>
+<div class="note-list">
+    {% for note in notes %}{% call note(base_path, book_id, note) %}{% endfor %}
+</div>
+{% endmacro %}
+
+{% macro note(base_path, book_id, note) %}
+<article class="note" style="order: {{ note.position() }}">
+    <header class="note-head">
+        {% match note.page %}
+        {% when Some with (page) %}<a class="note-page" href="{{ base_path }}/read/{{ book_id }}#page={{ page }}" data-page="{{ page }}">Page {{ page }}</a>
+        {% when None %}<span class="note-page">Whole book</span>
+        {% endmatch %}
+        <time datetime="{{ note.updated_at }}">{{ note.updated_at }}</time>
+        <button type="button"
+                class="bm-del"
+                title="Delete note"
+                aria-label="Delete note"
+                hx-delete="{{ base_path }}/books/{{ book_id }}/notes/{{ note.id }}"
+                hx-confirm="Delete this note?"
+                hx-target="closest .note"
+                hx-swap="delete">✕</button>
+    </header>
+    <div class="note-body">{{ note.html()|safe }}</div>
+    <details class="note-edit">
+        <summary>Edit</summary>
+        <form class="note-form"
+              hx-put="{{ base_path }}/books/{{ book_id }}/notes/{{ note.id }}"
+              hx-trigger="submit, keydown[(ctrlKey||metaKey)&&key=='Enter']"
+              hx-target="closest .note"
+              hx-swap="outerHTML"
+              hx-sync="this:drop">
+            <input type="hidden" name="seen" value="{{ note.updated_at }}">
+            {% match note.page %}
+            {% when Some with (page) %}{% call note_fields(note.body, page) %}
+            {% when None %}{% call note_fields(note.body, "") %}
+            {% endmatch %}
+        </form>
+    </details>
+</article>
+{% endmacro %}
+
+{% macro note_fields(body, page) %}
+<textarea name="body" rows="4" required placeholder="Write a note. **Markdown** works." aria-label="Note">{{ body }}</textarea>
+<div class="btn-row">
+    <label class="note-page-field">Page <input type="text" name="page" value="{{ page }}" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="–" title="A page number, or nothing for a note on the whole book"></label>
+    <button type="submit" class="btn btn-primary btn-sm" title="Ctrl+Enter">Save Note</button>
+</div>
+{% endmacro %}

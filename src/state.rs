@@ -41,6 +41,16 @@ pub struct Bookmark {
     pub created_at: String,
 }
 
+/// A comment on a book or on one of its pages.
+#[derive(Clone, Debug)]
+pub struct Note {
+    pub id: i64,
+    pub page: Option<i64>,
+    /// Markdown.
+    pub body: String,
+    pub updated_at: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct PdfCacheEntry {
     pub source_format: String,
@@ -103,6 +113,16 @@ impl StateStore {
                  created_at    TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id, page, id);
+
+             CREATE TABLE IF NOT EXISTS notes (
+                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                 book_id       INTEGER NOT NULL,
+                 page          INTEGER,
+                 body          TEXT NOT NULL,
+                 created_at    TEXT NOT NULL,
+                 updated_at    TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_notes_book ON notes(book_id, page, id);
 
              CREATE TABLE IF NOT EXISTS favorites (
                  book_id       INTEGER PRIMARY KEY,
@@ -344,6 +364,74 @@ impl StateStore {
     pub fn delete_bookmark(&self, bookmark_id: i64) -> Result<bool> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         let n = conn.execute("DELETE FROM bookmarks WHERE id = ?1", params![bookmark_id])?;
+        Ok(n > 0)
+    }
+
+    /// Notes on the book as a whole come first, then those on its pages.
+    pub fn list_notes(&self, book_id: i64) -> Result<Vec<Note>> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, page, body, updated_at FROM notes
+             WHERE book_id = ?1 ORDER BY page, id",
+        )?;
+        let rows = stmt.query_map(params![book_id], |r| {
+            Ok(Note {
+                id: r.get(0)?,
+                page: r.get(1)?,
+                body: r.get(2)?,
+                updated_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn add_note(&self, book_id: i64, page: Option<i64>, body: String) -> Result<Note> {
+        let now = now_rfc3339();
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        conn.execute(
+            "INSERT INTO notes (book_id, page, body, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![book_id, page, body, now],
+        )?;
+        Ok(Note {
+            id: conn.last_insert_rowid(),
+            page,
+            body,
+            updated_at: now,
+        })
+    }
+
+    /// Change a note that was last changed at `seen`. Returns `None`, and leaves the note alone, if
+    /// it was changed again or deleted since then.
+    pub fn update_note(
+        &self,
+        book_id: i64,
+        id: i64,
+        seen: &str,
+        page: Option<i64>,
+        body: String,
+    ) -> Result<Option<Note>> {
+        let now = now_rfc3339();
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE notes SET page = ?4, body = ?5, updated_at = ?6
+             WHERE id = ?2 AND book_id = ?1 AND updated_at = ?3",
+            params![book_id, id, seen, page, body, now],
+        )?;
+        Ok((changed == 1).then_some(Note {
+            id,
+            page,
+            body,
+            updated_at: now,
+        }))
+    }
+
+    pub fn delete_note(&self, book_id: i64, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        let n = conn.execute(
+            "DELETE FROM notes WHERE id = ?1 AND book_id = ?2",
+            params![id, book_id],
+        )?;
         Ok(n > 0)
     }
 

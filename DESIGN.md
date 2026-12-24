@@ -50,7 +50,7 @@ flowchart LR
     subgraph Container["Docker Container: librarian (127.0.0.1:8085)"]
         AX["Axum HTTP Server (Rust)"]
         CAT["In-Memory Catalog Index\n(auto-reloads on metadata.db mtime)"]
-        STATE["SQLite State Store\n(WAL mode: progress, bookmarks, favorites)"]
+        STATE["SQLite State Store\n(WAL mode: progress, bookmarks, notes, favorites)"]
         STREAM["Async HTTP Range Streamer\n(206 Partial Content)"]
         CONV["Single-Flight PDF Converter\n(ddjvu / mutool / ps2pdf)"]
         UI["Askama SSR + HTMX\n+ Mozilla PDF.js Viewer"]
@@ -107,6 +107,7 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 | --- | --- | --- |
 | `reading_progress` | book | Current page, number of pages, zoom, finished flag, time of the last change, UUID of the book |
 | `bookmarks` | bookmark | Book, page, label, when it was added |
+| `notes` | note | Book, page (none for a note on the whole book), Markdown text, when it was written and changed |
 | `favorites` | favorite book | When it was added |
 | `annotated_pdfs` | annotated book | UUID of the book; format, modification time and size of the file that was annotated |
 | `pdf_cache` | converted book | Format, modification time and size of its source; name and size of the PDF; when it was last opened |
@@ -115,7 +116,7 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 
 ```text
 /data/
-├── state.db              # Reading progress, bookmarks, favorites, cache index
+├── state.db              # Reading progress, bookmarks, notes, favorites, cache index
 ├── annotated/            # Annotated copies of books: {book_id}.pdf
 ├── pdf-cache/            # Converted non-PDF books: {book_id}.pdf
 └── cover-cache/          # Optional covers of your own: {book_id}.jpg (Librarian only reads them)
@@ -174,9 +175,14 @@ When a user opens `/read/{id}`:
 | `GET /` | Home library view: **Continue Reading** strip + searchable/filterable book grid |
 | `GET /books` | Full or HTMX-partial book grid (`?q=`, `?tag=`, `?author=`, `?series=`, `?format=`, `?status=reading\|finished\|favorites`, `?sort=recent\|title\|author\|added`, `?page=`) |
 | `GET /books/{id}` | Book detail page: metadata, description, tags, series link, formats, bookmarks, Read & Download buttons |
+| `POST /books/{id}/notes` | Add a note (`body`, `page`); returns its markup |
+| `PUT /books/{id}/notes/{note_id}` | Change a note. `seen` names the version that was changed; `409` if there is a newer one |
+| `DELETE /books/{id}/notes/{note_id}` | Delete a note |
 | `GET /authors`, `/tags`, `/series` | Browse facets with book counts |
 | `GET /read/{id}` | Reader shell embedding Mozilla PDF.js (`viewer.html?file=/books/{id}/file.pdf`) + top slim bar (Back to Library, Title, Bookmark button, Dark filter toggle, **Raw PDF** link) |
 | `GET /read/{id}/status` | HTMX polling fragment during first-time DJVU/EPUB/FB2 → PDF conversion |
+
+Requests that would change something are refused if they come from another website (`Sec-Fetch-Site: cross-site`).
 
 ### Media & Streaming Routes
 
@@ -212,6 +218,7 @@ When a user opens `/read/{id}`:
 - `askama` (`0.12`) — Compile-time type-checked HTML templates (zero runtime template parsing overhead)
 - `rusqlite` (`0.32`, `bundled`) — Bundled modern SQLite C library (no host `libsqlite3` mismatch; supports `SQLITE_OPEN_READ_ONLY` URI flags and `WAL` mode)
 - `http-body-util` — Reads uploads piece by piece
+- `pulldown-cmark` (`0.13`) — Markdown in notes. HTML inside a note is shown as text
 - `serde` + `serde_json` — API payloads & `/api/status` telemetry
 - `tracing` + `tracing-subscriber` — Structured container logs (`docker logs librarian`)
 - `anyhow` — Clean error handling
@@ -238,6 +245,7 @@ librarian/
 │   ├── annotations.rs      # Annotated copies, and which PDF a book opens with
 │   ├── converter.rs        # Single-flight async DJVU/EPUB/FB2/PS -> PDF conversion pipeline
 │   ├── covers.rs           # Deterministic SVG cover for books without one
+│   ├── markdown.rs         # Notes as safe HTML
 │   ├── temp_files.rs       # Temporary files that never outlive their purpose
 │   ├── time_util.rs        # Dates and sizes for display
 │   ├── test_support.rs     # TestApp: the whole app on a small throwaway library
@@ -245,6 +253,7 @@ librarian/
 │       ├── mod.rs          # Router assembly
 │       ├── pages.rs        # Askama SSR + HTMX handlers (library, facets, details, reader shell)
 │       ├── annotations.rs  # Saving and discarding annotations
+│       ├── notes.rs        # Adding, changing and deleting notes
 │       ├── files.rs        # Range-capable PDF streamer, cover endpoint, original format downloads
 │       └── api.rs          # Progress sync, bookmarks, favorites, /healthz, /api/status
 ├── templates/              # Askama HTML templates (base.html, index.html, partials/book_grid.html, reader.html, ...)
@@ -253,6 +262,7 @@ librarian/
     ├── js/htmx.min.js      # Vendored HTMX (no external CDN dependency on tailnet/offline)
     ├── js/reader.js        # PDF.js eventBus integration (resume page, auto-save progress, bookmarks, dark mode)
     ├── js/annotations.js   # Saves what is highlighted, written and drawn in PDF.js
+    ├── js/notes.js         # Warns before unsaved notes are lost
     ├── js/local-time.js    # Shows times in the reader's time zone
     └── pdfjs/              # Official Mozilla PDF.js prebuilt viewer (populated in Docker build / scripts/fetch-pdfjs.sh)
 ```

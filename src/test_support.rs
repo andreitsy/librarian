@@ -199,11 +199,20 @@ impl TestApp {
     }
 
     pub async fn send_json(&self, method: &str, uri: &str, json: &str) -> TestResponse {
+        self.send_body(method, uri, "application/json", json).await
+    }
+
+    pub async fn send_form(&self, method: &str, uri: &str, form: &str) -> TestResponse {
+        self.send_body(method, uri, "application/x-www-form-urlencoded", form)
+            .await
+    }
+
+    async fn send_body(&self, method: &str, uri: &str, kind: &str, body: &str) -> TestResponse {
         let req = Request::builder()
             .method(method)
             .uri(uri)
-            .header("content-type", "application/json")
-            .body(Body::from(json.to_owned()))
+            .header("content-type", kind)
+            .body(Body::from(body.to_owned()))
             .unwrap();
         self.send(req).await
     }

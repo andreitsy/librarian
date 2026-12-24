@@ -784,9 +784,16 @@ a { color: inherit; text-decoration: none; }
     min-height: 0;
 }
 
+.reader-columns {
+    flex: 1 1 auto;
+    position: relative;
+    display: flex;
+    min-height: 0;
+}
+
 .pdfjs-frame {
-    width: 100%;
-    height: 100%;
+    flex: 1 1 0;
+    min-width: 0;
     border: 0;
     background: #2b2e33;
 }
@@ -802,25 +809,30 @@ a { color: inherit; text-decoration: none; }
     font-size: 0.84rem;
 }
 
-.bookmarks-drawer {
-    position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
+.reader-drawer {
+    flex: none;
     width: 310px;
     max-width: 92vw;
-    z-index: 50;
     background: var(--bg-elev);
     border-left: 1px solid var(--border);
-    box-shadow: var(--shadow);
     padding: 0.85rem;
     display: flex;
     flex-direction: column;
     gap: 0.75rem;
 }
 
+/* With little space, the drawer covers the book instead of making it narrower. */
+@media (max-width: 900px) {
+    .reader-drawer {
+        position: absolute;
+        inset: 0 0 0 auto;
+        z-index: 50;
+        box-shadow: var(--shadow);
+    }
+}
+
 .reader-notice[hidden],
-.bookmarks-drawer[hidden] { display: none; }
+.reader-drawer[hidden] { display: none; }
 
 .drawer-head {
     display: flex;
@@ -879,6 +891,55 @@ a { color: inherit; text-decoration: none; }
 
 .bm-del:hover { color: var(--danger); }
 
+/* Notes, on the book page and in the reader */
+.note-form { display: flex; flex-direction: column; gap: 0.45rem; }
+.note-form .btn-row { justify-content: space-between; }
+
+.note-form textarea,
+.note-form input[name="page"] {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    color: var(--text);
+    font: inherit;
+    font-size: 0.88rem;
+    padding: 0.45rem 0.6rem;
+}
+
+.note-form textarea { width: 100%; resize: vertical; }
+.note-form input[name="page"] { width: 4rem; padding-block: 0.25rem; }
+.note-page-field { color: var(--text-muted); font-size: 0.83rem; }
+
+.note-list { display: flex; flex-direction: column; gap: 0.6rem; margin-top: 0.75rem; }
+.reader-drawer .note-list { margin-top: 0; overflow-y: auto; }
+
+.note {
+    flex: none;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 0.5rem 0.65rem;
+}
+
+.note-head { display: flex; align-items: baseline; gap: 0.6rem; font-size: 0.8rem; }
+.note-head time { color: var(--text-muted); }
+.note-head .bm-del { margin-left: auto; }
+.note-page { font-weight: 600; }
+a.note-page { color: var(--accent); }
+
+.note-body { font-size: 0.9rem; line-height: 1.5; overflow-wrap: anywhere; }
+.note-body > * { margin: 0.45rem 0; }
+.note-body :is(h1, h2, h3, h4, h5, h6) { font-size: 1rem; }
+.note-body a { color: var(--accent); text-decoration: underline; }
+.note-body :is(pre, table) { display: block; max-width: 100%; overflow-x: auto; }
+.note-body pre { background: var(--bg-elev); border-radius: 5px; padding: 0.5rem; }
+.note-body :is(th, td) { border: 1px solid var(--border); padding: 0.2rem 0.5rem; }
+.note-body blockquote { border-left: 3px solid var(--border); padding-left: 0.7rem; color: var(--text-muted); }
+.note-body img { max-width: 100%; }
+
+.note-edit summary { color: var(--text-muted); cursor: pointer; font-size: 0.8rem; }
+.note-edit[open] summary { margin-bottom: 0.45rem; }
+
 /* Conversion interstitial */
 .convert-card {
     max-width: 720px;
@@ -934,7 +995,10 @@ a { color: inherit; text-decoration: none; }
     .convert-card { flex-direction: column; }
 }
 
+.label-narrow { display: none; }
+
 /* On phones, the page number in the viewer's own toolbar is enough. */
 @media (max-width: 480px) {
-    .reader-status { display: none; }
+    .reader-status, .label-wide { display: none; }
+    .label-narrow { display: inline; }
 }

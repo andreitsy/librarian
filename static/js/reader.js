@@ -21,9 +21,7 @@
     const frame = document.getElementById("pdfjs-frame");
     const statusEl = document.getElementById("reader-page-status");
     const rawPdfLink = document.getElementById("raw-pdf-link");
-    const drawer = document.getElementById("bookmarks-drawer");
-    const toggleBtn = document.getElementById("bookmarks-toggle-btn");
-    const closeBtn = document.getElementById("bookmarks-close-btn");
+    const newNote = document.getElementById("new-note");
     const bmForm = document.getElementById("bookmark-form");
     const bmInput = document.getElementById("bookmark-label-input");
     const bmList = document.getElementById("bookmarks-list");
@@ -40,6 +38,8 @@
         if (rawPdfLink && rawPdfUrl) {
             rawPdfLink.href = `${rawPdfUrl}#page=${currentPage}`;
         }
+        // A new note is about the page being read, until something is typed.
+        if (!newNote.elements.body.value) newNote.elements.page.value = currentPage;
     }
 
     function buildProgressPayload() {
@@ -194,13 +194,6 @@
         if (document.visibilityState === "hidden") flushProgress(true);
     });
 
-    // Bookmarks drawer & CRUD
-    function updateBookmarkCount() {
-        if (toggleBtn && bmList) {
-            toggleBtn.textContent = `Bookmarks (${bmList.querySelectorAll("li").length})`;
-        }
-    }
-
     function jumpToPage(page) {
         currentPage = Math.max(1, Number(page));
         const app = getPdfApp();
@@ -212,17 +205,35 @@
         updateHeaderUI();
     }
 
-    if (toggleBtn && drawer) {
-        toggleBtn.addEventListener("click", () => {
-            drawer.hidden = !drawer.hidden;
-            if (!drawer.hidden && bmInput) bmInput.focus();
+    // The drawers at the side: bookmarks and notes. Only one of them is open at a time.
+    document.querySelectorAll("[data-drawer]").forEach((button) => {
+        const drawer = document.getElementById(button.dataset.drawer);
+        button.addEventListener("click", () => {
+            document.querySelectorAll(".reader-drawer").forEach((other) => {
+                other.hidden = other !== drawer || !other.hidden;
+            });
+            if (!drawer.hidden && drawer.contains(bmInput)) bmInput.focus();
         });
-    }
-    if (closeBtn && drawer) {
-        closeBtn.addEventListener("click", () => {
+        drawer.querySelector(".drawer-close").addEventListener("click", () => {
             drawer.hidden = true;
         });
-    }
+
+        const list = drawer.querySelector(".bookmarks-list, .note-list");
+        const count = button.querySelector(".count");
+        const showCount = () => {
+            count.textContent = `(${list.children.length})`;
+        };
+        new MutationObserver(showCount).observe(list, { childList: true });
+    });
+
+    document.getElementById("notes-drawer").addEventListener("click", (event) => {
+        const link = event.target.closest("a[data-page]");
+        if (!link) return;
+        event.preventDefault();
+        jumpToPage(link.dataset.page);
+    });
+    // Emptying the form also empties its page, but only after this event.
+    newNote.addEventListener("reset", () => setTimeout(updateHeaderUI));
 
     if (bmList) {
         bmList.addEventListener("click", (e) => {
@@ -238,7 +249,6 @@
                     if (res.ok) {
                         const li = del.closest("li");
                         if (li) li.remove();
-                        updateBookmarkCount();
                     }
                 });
             }
@@ -287,7 +297,6 @@
                     bmList.appendChild(li);
 
                     if (bmInput) bmInput.value = "";
-                    updateBookmarkCount();
                 });
         });
     }

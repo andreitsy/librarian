@@ -3,6 +3,7 @@ mod calibre;
 mod config;
 mod converter;
 mod covers;
+mod markdown;
 mod routes;
 mod state;
 mod temp_files;

@@ -181,7 +181,7 @@
     }
 
     async function reloadIfOutdated() {
-        if (!isBookOpen() || saving || hasUnsavedChanges()) return;
+        if (!isBookOpen() || saving || hasUnsavedChanges() || window.hasUnsavedNotes()) return;
         const response = await fetch(`${bookApi}/pdf-version`).catch(() => null);
         if (!response || !response.ok) return;
         const current = await response.json();

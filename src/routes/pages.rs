@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::calibre::{matches_query, Book, BookFormat, BookIdentifier, FacetCount};
 use crate::converter::ConversionState;
 use crate::routes::AppState;
-use crate::state::{Bookmark, ReadingProgress};
+use crate::state::{Bookmark, Note, ReadingProgress};
 use crate::time_util::{format_bytes, format_rfc3339, url_encode};
 
 #[derive(Default, Deserialize)]
@@ -163,6 +163,7 @@ struct BookDetailTemplate {
     progress: Option<ReadingProgress>,
     progress_percent: u8,
     bookmarks: Vec<Bookmark>,
+    notes: Vec<Note>,
     annotated: Option<AnnotatedView>,
 }
 
@@ -215,6 +216,7 @@ struct ReaderTemplate {
     pdfjs_available: bool,
     download_url: String,
     bookmarks: Vec<Bookmark>,
+    notes: Vec<Note>,
 }
 
 #[derive(Template)]
@@ -574,6 +576,7 @@ pub async fn book_detail(
         progress,
         progress_percent,
         bookmarks,
+        notes: state.state.list_notes(book_id).unwrap_or_default(),
         annotated,
     })
 }
@@ -703,6 +706,7 @@ pub async fn reader(
             pdfjs_available,
             download_url,
             bookmarks,
+            notes: state.state.list_notes(book_id).unwrap_or_default(),
         });
         // The page names the version of the PDF. The Back button must not bring back an old one, which
         // would be without the annotations made since.
