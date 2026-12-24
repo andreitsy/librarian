@@ -1,0 +1,149 @@
+//! A throwaway Calibre library with a router over it, for tests that send real requests.
+
+use std::collections::HashMap;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use rusqlite::Connection;
+use tower::ServiceExt;
+
+use crate::calibre::CatalogStore;
+use crate::config::{CliAction, Config};
+use crate::converter::PdfConverter;
+use crate::routes::{build_router, AppState};
+use crate::state::StateStore;
+
+/// The part of Calibre's schema that Librarian reads.
+pub const CALIBRE_SCHEMA: &str = "
+    CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT, timestamp TEXT, pubdate TEXT, series_index REAL, author_sort TEXT, path TEXT, uuid TEXT, has_cover INTEGER);
+    CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
+    CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
+    CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
+    CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
+    CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
+    CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER);
+    CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER);
+    CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+    CREATE TABLE comments (id INTEGER PRIMARY KEY, book INTEGER, text TEXT);
+    CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);
+    CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, uncompressed_size INTEGER, name TEXT);";
+
+/// Book 1 is a PDF. Book 2 is a PostScript file, which has to be converted before it can be read.
+const SAMPLE_BOOKS: &str = "
+    INSERT INTO books VALUES (1, 'Quantum Notes', 'Quantum Notes', '', '2004-01-01', 1.0, 'Doe, Jane', 'Jane Doe/Quantum Notes (1)', 'uuid-1', 0);
+    INSERT INTO books VALUES (2, 'Old Preprint', 'Old Preprint', '', '1999-01-01', 1.0, 'Smith, John', 'John Smith/Old Preprint (2)', 'uuid-2', 0);
+    INSERT INTO authors VALUES (1, 'Jane Doe'), (2, 'John Smith');
+    INSERT INTO books_authors_link (book, author) VALUES (1, 1), (2, 2);
+    INSERT INTO tags VALUES (1, 'Physics');
+    INSERT INTO books_tags_link (book, tag) VALUES (1, 1);
+    INSERT INTO data (book, format, uncompressed_size, name) VALUES (1, 'PDF', 0, 'notes'), (2, 'PS', 0, 'preprint');";
+
+const SAMPLE_PDF: &[u8] =
+    b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
+
+/// A directory that is deleted when the test ends.
+pub struct TestDir(PathBuf);
+
+impl TestDir {
+    pub fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("librarian-test-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub struct TestApp {
+    _dir: TestDir,
+    router: Router,
+}
+
+pub struct TestResponse {
+    pub status: StatusCode,
+}
+
+impl TestApp {
+    /// Start over the sample library. `env` overrides settings by their environment variable names.
+    pub fn new(env: &[(&str, &str)]) -> Self {
+        let dir = TestDir::new();
+        let library = dir.join("library");
+        for (folder, file) in [
+            ("Jane Doe/Quantum Notes (1)", "notes.pdf"),
+            ("John Smith/Old Preprint (2)", "preprint.ps"),
+        ] {
+            std::fs::create_dir_all(library.join(folder)).unwrap();
+            std::fs::write(library.join(folder).join(file), SAMPLE_PDF).unwrap();
+        }
+        Connection::open(library.join("metadata.db"))
+            .unwrap()
+            .execute_batch(&format!("{CALIBRE_SCHEMA}{SAMPLE_BOOKS}"))
+            .unwrap();
+
+        let pdfjs = dir.join("pdfjs");
+        std::fs::create_dir_all(pdfjs.join("web")).unwrap();
+        std::fs::write(pdfjs.join("web/viewer.html"), "viewer").unwrap();
+
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        let mut vars: HashMap<String, String> = HashMap::from([
+            ("CALIBRE_DIR".into(), path(&library)),
+            ("DATA_DIR".into(), path(&dir.join("data"))),
+            (
+                "STATIC_DIR".into(),
+                concat!(env!("CARGO_MANIFEST_DIR"), "/static").into(),
+            ),
+            ("PDFJS_DIR".into(), path(&pdfjs)),
+            // Called as `cp <source> <output>`, which is all a stand-in converter has to do.
+            ("PS2PDF_BIN".into(), "cp".into()),
+        ]);
+        vars.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+
+        let CliAction::Run(config) = Config::from_args_and_env(&[], &vars).unwrap() else {
+            panic!("expected Run");
+        };
+        let state_store = StateStore::open(&config.state_db).unwrap();
+        let router = build_router(Arc::new(AppState {
+            catalog: CatalogStore::new(config.metadata_db.clone(), config.catalog_refresh_secs),
+            converter: PdfConverter::new(config.clone(), state_store.clone()),
+            state: state_store,
+            config,
+        }));
+        Self { _dir: dir, router }
+    }
+
+    pub async fn send(&self, req: Request<Body>) -> TestResponse {
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        TestResponse {
+            status: res.status(),
+        }
+    }
+
+    pub async fn get(&self, uri: &str) -> TestResponse {
+        self.send(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+    }
+}

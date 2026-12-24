@@ -116,34 +116,39 @@ async fn fix_static_headers(req: Request, next: Next) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::collections::HashMap;
-    use crate::config::CliAction;
+    use axum::http::StatusCode;
 
-    #[test]
-    fn router_builds_cleanly_at_root_and_with_base_path() {
-        let dir = std::env::temp_dir().join(format!("librarian-router-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    use crate::test_support::TestApp;
 
-        for base in ["", "/books"] {
-            let mut env = HashMap::new();
-            env.insert("DATA_DIR".into(), dir.to_string_lossy().to_string());
-            env.insert("BASE_PATH".into(), base.into());
-            let CliAction::Run(config) = Config::from_args_and_env(&[], &env).unwrap() else {
-                panic!("expected Run");
-            };
-            let catalog = CatalogStore::new(config.metadata_db.clone(), 5);
-            let state_store = StateStore::open(&config.state_db).unwrap();
-            let converter = PdfConverter::new(config.clone(), state_store.clone());
-            let _router = build_router(Arc::new(AppState {
-                config,
-                catalog,
-                state: state_store,
-                converter,
-            }));
+    #[tokio::test]
+    async fn serves_every_page_of_the_library() {
+        let app = TestApp::new(&[]);
+        for uri in [
+            "/",
+            "/books",
+            "/books/1",
+            "/authors",
+            "/tags",
+            "/series",
+            "/read/1",
+            "/books/1/file.pdf",
+            "/books/1/cover",
+            "/books/1/download/PDF",
+            "/api/status",
+            "/healthz",
+            "/static/css/app.css",
+            "/static/pdfjs/web/viewer.html",
+        ] {
+            assert_eq!(app.get(uri).await.status, StatusCode::OK, "GET {uri}");
         }
+        assert_eq!(app.get("/books/99").await.status, StatusCode::NOT_FOUND);
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[tokio::test]
+    async fn serves_pages_under_base_path() {
+        let app = TestApp::new(&[("BASE_PATH", "/library")]);
+        for uri in ["/healthz", "/library/healthz", "/library", "/library/books"] {
+            assert_eq!(app.get(uri).await.status, StatusCode::OK, "GET {uri}");
+        }
     }
 }

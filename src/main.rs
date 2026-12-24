@@ -4,6 +4,8 @@ mod converter;
 mod covers;
 mod routes;
 mod state;
+#[cfg(test)]
+mod test_support;
 mod time_util;
 
 use std::sync::Arc;

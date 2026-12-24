@@ -628,6 +628,7 @@ pub fn file_mtime_and_size(path: &Path) -> Result<(i64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{TestDir, CALIBRE_SCHEMA};
 
     #[test]
     fn strips_html_comments_cleanly() {
@@ -637,40 +638,20 @@ mod tests {
 
     #[test]
     fn loads_mock_calibre_db_read_only() {
-        let dir = std::env::temp_dir().join(format!("librarian-calibre-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new();
         let db_path = dir.join("metadata.db");
-
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, sort TEXT, timestamp TEXT, pubdate TEXT, series_index REAL, author_sort TEXT, path TEXT, uuid TEXT, has_cover INTEGER);
-                 CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
-                 CREATE TABLE books_authors_link (id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
-                 CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
-                 CREATE TABLE books_tags_link (id INTEGER PRIMARY KEY, book INTEGER, tag INTEGER);
-                 CREATE TABLE series (id INTEGER PRIMARY KEY, name TEXT);
-                 CREATE TABLE books_series_link (id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
-                 CREATE TABLE publishers (id INTEGER PRIMARY KEY, name TEXT);
-                 CREATE TABLE books_publishers_link (id INTEGER PRIMARY KEY, book INTEGER, publisher INTEGER);
-                 CREATE TABLE languages (id INTEGER PRIMARY KEY, lang_code TEXT);
-                 CREATE TABLE books_languages_link (id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER);
-                 CREATE TABLE ratings (id INTEGER PRIMARY KEY, rating INTEGER);
-                 CREATE TABLE books_ratings_link (id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
-                 CREATE TABLE comments (id INTEGER PRIMARY KEY, book INTEGER, text TEXT);
-                 CREATE TABLE identifiers (id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);
-                 CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, uncompressed_size INTEGER, name TEXT);
-
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(&format!(
+                "{CALIBRE_SCHEMA}
                  INSERT INTO books VALUES (1, 'Квантовая механика', 'Квантовая механика', '2026-01-01', '2004-01-01', 3.0, 'Landau', 'Landau/QM (1)', 'uuid-1', 1);
                  INSERT INTO authors VALUES (1, 'Л. Д. Ландау');
                  INSERT INTO books_authors_link VALUES (1, 1, 1);
                  INSERT INTO tags VALUES (1, 'Physics');
                  INSERT INTO books_tags_link VALUES (1, 1, 1);
-                 INSERT INTO data VALUES (1, 1, 'DJVU', 123456, 'qm');",
-            )
+                 INSERT INTO data VALUES (1, 1, 'DJVU', 123456, 'qm');"
+            ))
             .unwrap();
-        }
 
         let store = CatalogStore::new(db_path.clone(), 5);
         let snap = store.snapshot();
@@ -681,7 +662,5 @@ mod tests {
         assert_eq!(book.authors, vec!["Л. Д. Ландау"]);
         assert!(matches_query(book, "ландау physics djvu"));
         assert_eq!(book.preferred_readable_format().unwrap().format, "DJVU");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
