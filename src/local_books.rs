@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
+use tracing::warn;
 
 use crate::annotations::AnnotatedPdfs;
 use crate::calibre::{Book, BookFormat, CatalogStore};
@@ -309,17 +310,23 @@ pub fn add_format_to_local_book(
     ensure!(file_size > 0, "book file is empty");
 
     let file_stem = sanitize_filename(&stem, book_id);
-    let dest = dir.join(format!("{file_stem}.{}", format.to_ascii_lowercase()));
-    move_into_place(&staged_file, &dest)?;
+    let ext = format.to_ascii_lowercase();
+    move_into_place(&staged_file, &dir.join(format!("{file_stem}.{ext}")))?;
 
-    state.upsert_local_book_format(
+    let previous = state.upsert_local_book_format(
         book_id,
         &LocalBookFormatRecord {
             format,
-            filename: file_stem,
+            filename: file_stem.clone(),
             size: file_size,
         },
     )?;
+    if let Some(name) = previous.filter(|name| *name != file_stem) {
+        let old = dir.join(format!("{name}.{ext}"));
+        if let Err(error) = std::fs::remove_file(&old) {
+            warn!(book_id, %error, path = %old.display(), "cannot remove the replaced file");
+        }
+    }
 
     catalog.reload_now();
     catalog
@@ -623,6 +630,30 @@ mod tests {
         remove_interrupted_uploads(&dir);
         assert_eq!(names_in(&root), ["1000000"]);
         assert_eq!(names_in(&book_dir(&dir, 1_000_000)), ["a.pdf"]);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_format_leaves_no_old_file() {
+        let app = TestApp::new(&[]);
+        let post = async |uri: &str, body: &'static [u8]| {
+            let req = axum::http::Request::post(uri);
+            app.send(req.body(axum::body::Body::from(body)).unwrap())
+                .await
+                .json()
+        };
+        let id = post("/api/books?filename=one.pdf", SAMPLE_PDF).await["id"].clone();
+        let formats = format!("/api/books/{id}/formats");
+        post(&format!("{formats}?filename=one.epub"), b"epub").await;
+        let dir = book_dir(&app.state.config.data_dir, id.as_i64().unwrap());
+
+        for (name, new) in [("two.pdf", &b"%PDF- new"[..]), ("two.pdf", b"%PDF- newer")] {
+            post(&format!("{formats}?filename={name}"), new).await;
+            let mut names = names_in(&dir);
+            names.sort();
+            assert_eq!(names, ["one.epub", "two.pdf"]);
+            let shown = app.get(&format!("/books/{id}/download/PDF")).await;
+            assert_eq!(shown.body, new);
+        }
     }
 
     #[test]
