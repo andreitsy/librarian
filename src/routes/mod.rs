@@ -41,6 +41,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .fallback_service(ServeDir::new(static_dir))
         .layer(middleware::from_fn(fix_static_headers));
 
+    // Books are sent exactly as stored. Compressing them would drop `Content-Length` and
+    // `Accept-Ranges`, and PDF.js would have to download a whole book before showing a page.
+    let media = Router::new()
+        .route("/books/{id}/file.pdf", get(files::stream_pdf))
+        .route("/books/{id}/cover", get(files::serve_cover))
+        .route("/books/{id}/download/{format}", get(files::download_original));
+
     let routes = Router::new()
         // Pages (Askama SSR + HTMX)
         .route("/", get(pages::home))
@@ -51,10 +58,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/series", get(pages::browse_series))
         .route("/read/{id}", get(pages::reader))
         .route("/read/{id}/status", get(pages::conversion_status))
-        // Media & Range-capable PDF streaming
-        .route("/books/{id}/file.pdf", get(files::stream_pdf))
-        .route("/books/{id}/cover", get(files::serve_cover))
-        .route("/books/{id}/download/{format}", get(files::download_original))
         // State & Telemetry API
         .route("/healthz", get(api::healthz))
         .route("/api/status", get(api::api_status))
@@ -73,6 +76,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Static assets (PDF.js mounted before /static so PDFJS_DIR can point anywhere)
         .nest("/static/pdfjs", pdfjs_service)
         .nest("/static", static_service)
+        .layer(CompressionLayer::new())
+        .merge(media)
         .with_state(state);
 
     let app = if base_path.is_empty() {
@@ -83,8 +88,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .nest(&base_path, routes)
     };
 
-    app.layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http())
+    app.layer(TraceLayer::new_for_http())
 }
 
 /// Ensure `.mjs` files always carry `text/javascript; charset=utf-8` for Mozilla PDF.js ES modules,

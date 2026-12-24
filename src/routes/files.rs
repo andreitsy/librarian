@@ -161,3 +161,34 @@ fn content_disposition(kind: &str, utf8_filename: &str) -> Option<HeaderValue> {
     let val = format!(r#"{kind}; filename="{ascii_fallback}"; filename*=UTF-8''{encoded}"#);
     HeaderValue::from_str(&val).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+
+    use crate::test_support::{TestApp, SAMPLE_PDF};
+
+    #[tokio::test]
+    async fn books_are_sent_uncompressed_and_by_range() {
+        let app = TestApp::new(&[]);
+        let get = |uri: &str| Request::get(uri).header("accept-encoding", "gzip");
+
+        for uri in ["/books/1/file.pdf", "/books/1/download/PDF"] {
+            let res = app.send(get(uri).body(Body::empty()).unwrap()).await;
+            assert_eq!(res.header("content-encoding"), None, "{uri}");
+            assert_eq!(res.header("accept-ranges"), Some("bytes"), "{uri}");
+            let length = SAMPLE_PDF.len().to_string();
+            assert_eq!(res.header("content-length"), Some(&*length), "{uri}");
+            assert_eq!(res.body, SAMPLE_PDF, "{uri}");
+        }
+
+        let part = get("/books/1/file.pdf").header("range", "bytes=0-4");
+        let part = app.send(part.body(Body::empty()).unwrap()).await;
+        assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part.body, b"%PDF-");
+
+        let page = app.send(get("/books/1").body(Body::empty()).unwrap()).await;
+        assert_eq!(page.header("content-encoding"), Some("gzip"));
+    }
+}

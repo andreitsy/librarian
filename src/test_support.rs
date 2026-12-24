@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::Router;
 use rusqlite::Connection;
 use tower::ServiceExt;
@@ -47,7 +47,7 @@ const SAMPLE_BOOKS: &str = "
     INSERT INTO books_tags_link (book, tag) VALUES (1, 1);
     INSERT INTO data (book, format, uncompressed_size, name) VALUES (1, 'PDF', 0, 'notes'), (2, 'PS', 0, 'preprint');";
 
-const SAMPLE_PDF: &[u8] =
+pub const SAMPLE_PDF: &[u8] =
     b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
 
 /// A directory that is deleted when the test ends.
@@ -85,12 +85,17 @@ pub struct TestApp {
 
 pub struct TestResponse {
     pub status: StatusCode,
+    pub headers: HeaderMap,
     pub body: Vec<u8>,
 }
 
 impl TestResponse {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 }
 
@@ -146,6 +151,7 @@ impl TestApp {
         let res = self.router.clone().oneshot(req).await.unwrap();
         TestResponse {
             status: res.status(),
+            headers: res.headers().clone(),
             body: to_bytes(res.into_body(), usize::MAX)
                 .await
                 .unwrap()
