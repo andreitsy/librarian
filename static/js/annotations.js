@@ -10,6 +10,7 @@
 
     const CHECK_EVERY_MS = 1500;
     const RETRY_AFTER_MS = 15000;
+    const ASK_AGAIN_AFTER_MS = 5000;
     const bookApi = `${shell.dataset.basePath}/api/books/${shell.dataset.bookId}`;
     const tab = String(Math.random()); // so that the server knows this tab's own saves
 
@@ -28,6 +29,7 @@
     let nextSaveAt = 0;
     let failure = "";
     let otherVersion = null; // set while the user has to decide between two versions
+    let askForVersionAt = Infinity; // when to check whether the server has a newer version
 
     // PDF.js announces itself before it opens the book.
     document.addEventListener("webviewerloaded", (event) => {
@@ -45,6 +47,7 @@
             app.save = () => (isBookOpen() ? saveNow() : saveToDisk.call(app));
         });
         viewer.addEventListener("keydown", saveOnShortcut, true);
+        viewer.addEventListener("focus", checkVersion);
         viewer.addEventListener("input", (e) => {
             if (e.target.closest(".annotationLayer")) formEdited = true;
         });
@@ -174,6 +177,7 @@
         const due = settled && current !== savedChanges && Date.now() >= nextSaveAt;
         if (due && otherVersion === null) save();
         else render();
+        reloadIfOutdated();
     }, CHECK_EVERY_MS);
 
     function saveOnShortcut(event) {
@@ -193,13 +197,25 @@
         window.location.reload();
     }
 
+    function canReload() {
+        return isBookOpen() && !saving && !hasUnsavedChanges() && !window.hasUnsavedNotes();
+    }
+
     async function reloadIfOutdated() {
-        if (!isBookOpen() || saving || hasUnsavedChanges() || window.hasUnsavedNotes()) return;
-        const response = await fetch(`${bookApi}/pdf-version`).catch(() => null);
-        if (!response || !response.ok) return;
-        const current = await response.json();
-        const outdated = current.version && current.version !== version;
-        if (outdated && !saving && !hasUnsavedChanges()) reload();
+        if (Date.now() < askForVersionAt || document.hidden || !canReload()) return;
+        askForVersionAt = Infinity;
+        const current = await fetch(`${bookApi}/pdf-version`)
+            .then((response) => (response.ok ? response.json() : null))
+            .catch(() => null);
+        // A phone that wakes up isn't connected at once.
+        if (!current) askForVersionAt = Date.now() + ASK_AGAIN_AFTER_MS;
+        else if (current.version && current.version !== version && canReload()) reload();
+    }
+
+    /** Another device may have annotated the book while this page was not in use. */
+    function checkVersion() {
+        askForVersionAt = 0;
+        reloadIfOutdated();
     }
 
     button.addEventListener("click", saveNow);
@@ -216,8 +232,13 @@
 
     // On phones, this may be the last chance to save.
     document.addEventListener("visibilitychange", () => {
-        if (!document.hidden) reloadIfOutdated();
+        if (!document.hidden) checkVersion();
         else if (hasUnsavedChanges()) saveNow();
+    });
+    window.addEventListener("focus", checkVersion);
+    window.addEventListener("online", () => {
+        nextSaveAt = 0;
+        checkVersion();
     });
 
     window.addEventListener("beforeunload", (event) => {

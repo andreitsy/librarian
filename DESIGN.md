@@ -137,6 +137,7 @@ Highlights, text, drawings and images added in the reader are saved into a copy 
 
 - **Saving** (`static/js/annotations.js`): PDF.js returns the file as it was opened, followed by a section with the changes. Only that section is uploaded, so annotating a 270 MB book sends a few kilobytes. This happens shortly after a change, on `Ctrl+S`, with the Save button, and when the tab is hidden. A drawing in progress waits until it is finished or saved explicitly.
 - **Versions**: An upload names the version of the PDF it is based on (modification time and size). If another tab or device has saved in the meantime, the server answers `409` and the reader asks which version to keep. The answer to a save can get lost, so uploads also carry a random name for the tab and a number: the tab that saved last may go on from there.
+- **Several devices**: When the reader is shown again, gets the focus or is back online, it checks whether there is a newer version, and loads that if nothing is unsaved.
 - **Safety**: The new copy is written to a temporary file, checked, flushed to disk and renamed over the old one.
 - **Caching**: The reader opens `file.pdf?v={version}`, which browsers may keep for good. Without the right `v`, they have to ask every time.
 - **Going back**: When the last annotation is removed, so is the copy. "Discard" on the book's page removes both at once. If the original has been replaced since, that page says so.
