@@ -127,16 +127,19 @@
     });
     applyPdfVisualFilter(activeFilterMode);
 
-    function hookPdfJsFrame() {
-        const app = getPdfApp();
-        if (!app || !app.initializedPromise) return;
-
+    // PDF.js announces itself before it opens the book.
+    document.addEventListener("webviewerloaded", (event) => {
+        const app = event.detail.source.PDFViewerApplication;
         applyPdfVisualFilter(activeFilterMode);
 
         app.initializedPromise.then(() => {
-            applyPdfVisualFilter(activeFilterMode);
             const bus = app.eventBus;
-            if (!bus) return;
+
+            // Not part of the URL: given a zoom there, PDF.js opens cropped pages below their top.
+            const setZoom = () => {
+                app.pdfViewer.currentScaleValue = initialZoom;
+            };
+            bus.on("pagesinit", setZoom, { once: true });
 
             const syncFromViewer = () => {
                 if (app.pagesCount && app.pagesCount > 0) {
@@ -178,14 +181,12 @@
                 scheduleSave();
             });
         });
-    }
+    });
 
     if (frame) {
-        frame.addEventListener("load", hookPdfJsFrame);
         // Load the viewer on the right page from the start. A jump afterwards can be undone: the
         // viewer returns to the page in its own URL while it lays out the document.
-        const src = frame.dataset.src;
-        frame.src = `${src}${src.includes("#") ? "&" : "#"}page=${currentPage}`;
+        frame.src = `${frame.dataset.src}#page=${currentPage}`;
     }
 
     window.addEventListener("pagehide", () => flushProgress(true));

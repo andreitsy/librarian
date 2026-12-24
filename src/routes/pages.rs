@@ -618,15 +618,13 @@ pub async fn browse_series(State(state): State<Arc<AppState>>) -> Response {
     render_browse(&state, "series", "Series", "series", &snap.series)
 }
 
-/// Convert a saved zoom to the value PDF.js expects in its URL.
-///
-/// `reader.js` saves a preset name or a scale factor (`1.25`). The URL takes a percentage (`125`).
-fn viewer_zoom(saved: &str) -> String {
+/// The zoom to open a book at: a preset name or a scale factor (`1.25`), as saved by `reader.js`.
+fn usable_zoom(saved: &str) -> &str {
     match saved.parse::<f64>() {
-        // The range the viewer's own zoom buttons cover. Anything outside it isn't a real choice.
-        Ok(scale) if (0.1..=10.0).contains(&scale) => format!("{:.0}", scale * 100.0),
-        Ok(_) => "page-width".to_string(),
-        Err(_) => saved.to_string(),
+        // Outside the range of the viewer's own zoom buttons, so not a real choice. Early versions
+        // saved such values by mistake.
+        Ok(scale) if !(0.1..=10.0).contains(&scale) => "page-width",
+        _ => saved,
     }
 }
 
@@ -668,8 +666,8 @@ pub async fn reader(
         let initial_page = progress.as_ref().map(|p| p.current_page).unwrap_or(1).max(1);
         let initial_zoom = progress
             .as_ref()
-            .map(|p| p.zoom.clone())
-            .unwrap_or_else(|| "page-width".to_string());
+            .map_or("page-width", |p| usable_zoom(&p.zoom))
+            .to_string();
         let is_favorite = state.state.is_favorite(book_id).unwrap_or(false);
         let bookmarks = state.state.list_bookmarks(book_id).unwrap_or_default();
 
@@ -683,9 +681,8 @@ pub async fn reader(
         let raw_pdf_url = format!("{base}/books/{}/file.pdf", book.id);
         let pdfjs_available = state.config.pdfjs_dir.join("web/viewer.html").is_file();
         let pdfjs_iframe_url = format!(
-            "{base}/static/pdfjs/web/viewer.html?file={}#zoom={}",
-            url_encode(&format!("{raw_pdf_url}?v={}", pdf.version)),
-            url_encode(&viewer_zoom(&initial_zoom))
+            "{base}/static/pdfjs/web/viewer.html?file={}",
+            url_encode(&format!("{raw_pdf_url}?v={}", pdf.version))
         );
 
         let page = render_template(ReaderTemplate {
@@ -819,21 +816,22 @@ mod tests {
     #[tokio::test]
     async fn reader_reopens_at_the_saved_zoom() {
         let app = TestApp::new(&[]);
-        for (saved, in_url) in [
-            ("1.25", "zoom=125"),
-            ("0.67", "zoom=67"),
-            ("page-fit", "zoom=page-fit"),
-            // Left behind by versions that wrote the scale into the URL unconverted.
-            ("0.01", "zoom=page-width"),
+        for (saved, reopened) in [
+            ("1.25", "1.25"),
+            ("page-fit", "page-fit"),
+            // Left behind by early versions.
+            ("0.01", "page-width"),
         ] {
             let progress = format!(r#"{{"current_page": 3, "total_pages": 9, "zoom": "{saved}"}}"#);
             app.send_json("PUT", "/api/books/1/progress", &progress)
                 .await;
             let page = app.get("/read/1").await.text();
             assert!(
-                page.contains(&format!("{in_url}\"")),
-                "saved zoom {saved} should open with {in_url}"
+                page.contains(&format!("data-initial-zoom=\"{reopened}\"")),
+                "saved zoom {saved} should open as {reopened}"
             );
+            // PDF.js misplaces cropped pages if it gets the zoom in its URL.
+            assert!(!page.contains("#zoom"));
         }
     }
 
