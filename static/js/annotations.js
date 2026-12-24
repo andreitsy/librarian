@@ -11,6 +11,7 @@
     const CHECK_EVERY_MS = 1500;
     const RETRY_AFTER_MS = 15000;
     const bookApi = `${shell.dataset.basePath}/api/books/${shell.dataset.bookId}`;
+    const tab = String(Math.random()); // so that the server knows this tab's own saves
 
     let app = null; // the PDF.js viewer
     let editor = null; // its annotation editor
@@ -23,6 +24,7 @@
     let needsWholeFile = false; // whether that version starts differently than the file opened here
     let seenChanges = ""; // the changes at the last check
     let saving = null; // the save that is running
+    let savesSent = 0;
     let nextSaveAt = 0;
     let failure = "";
     let otherVersion = null; // set while the user has to decide between two versions
@@ -96,6 +98,7 @@
             })
             .catch((error) => {
                 failure = error.message;
+                savedChanges = null; // unknown: perhaps only the answer was lost
                 nextSaveAt = Date.now() + RETRY_AFTER_MS;
             })
             .finally(() => {
@@ -113,7 +116,13 @@
         // PDF.js keeps the file as it was opened and adds the changes at its end. Send only those, if
         // the server has the rest.
         const offset = needsWholeFile ? 0 : (await pdf.getDownloadInfo()).length;
-        const query = new URLSearchParams({ base: version, offset, source: shell.dataset.pdfSource });
+        const query = new URLSearchParams({
+            base: version,
+            offset,
+            source: shell.dataset.pdfSource,
+            tab,
+            number: ++savesSent,
+        });
         const response = await fetch(`${bookApi}/annotated.pdf?${query}`, {
             method: "PUT",
             headers: { "Content-Type": "application/pdf" },

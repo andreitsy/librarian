@@ -11,6 +11,7 @@ use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tracing::{error, info};
 
+use crate::annotations::LastSave;
 use crate::calibre::Book;
 use crate::routes::AppState;
 
@@ -27,6 +28,10 @@ pub struct SaveQuery {
     /// Which version of the book's own file the reader has opened.
     #[serde(default)]
     source: String,
+    /// A random name for the browser tab that sends this, and how many saves it has sent.
+    tab: Option<String>,
+    #[serde(default)]
+    number: u32,
 }
 
 enum SaveError {
@@ -84,17 +89,25 @@ async fn save_copy(
     query: &SaveQuery,
     body: &mut Limited<Body>,
 ) -> Result<(), SaveError> {
-    let current = || {
+    let current = |last: Option<&LastSave>| {
         let pdf = state.readable_pdf(book);
         let version = pdf.as_ref().map_or("", |pdf| &pdf.version);
-        if version == query.base {
+        let may_replace = match last {
+            // This tab made the current version, and may not know, because answers can get lost. But
+            // a save that was overtaken by a later one comes too late.
+            Some(last) if last.version == version && query.tab.as_ref() == Some(&last.tab) => {
+                query.number >= last.number
+            }
+            _ => version == query.base,
+        };
+        if may_replace {
             Ok(pdf)
         } else {
             Err(SaveError::Conflict)
         }
     };
 
-    let base = current()?;
+    let base = current(state.annotations.lock().get(&book.id))?;
     if query.offset > base.as_ref().map_or(0, |pdf| pdf.size) {
         return Err(SaveError::Unusable("offset is beyond the end of the PDF"));
     }
@@ -125,12 +138,21 @@ async fn save_copy(
     }
 
     // Check again, now that the upload has arrived: another tab may have saved in the meantime.
-    let _guard = state.annotations.lock();
-    current()?;
+    let mut last_saves = state.annotations.lock();
+    current(last_saves.get(&book.id))?;
     if received == 0 && is_original(state, book, query.offset) {
         state.annotations.remove(book)?;
     } else {
         state.annotations.replace(book, temp, &query.source)?;
+    }
+    if let (Some(tab), Some(pdf)) = (query.tab.clone(), state.readable_pdf(book)) {
+        let (number, version) = (query.number, pdf.version);
+        let save = LastSave {
+            tab,
+            number,
+            version,
+        };
+        last_saves.insert(book.id, save);
     }
     Ok(())
 }
@@ -277,6 +299,28 @@ mod tests {
         let replaced = save(&app, 1, &current, 0, &mine).await;
         assert_eq!(replaced.status, StatusCode::OK);
         assert_eq!(app.get("/books/1/file.pdf").await.body, mine);
+    }
+
+    #[tokio::test]
+    async fn a_tab_can_go_on_when_the_answer_to_its_save_was_lost() {
+        let app = TestApp::new(&[]);
+        let opened = version_in_reader(&app, 1).await;
+        let save = async |tab: &str, number: u32, body: &[u8]| {
+            let base = format!("{opened}&tab={tab}&number={number}");
+            save(&app, 1, &base, SAMPLE_LEN, body).await.status
+        };
+        assert_eq!(save("a", 1, b"%%EOF first").await, StatusCode::OK);
+        assert_eq!(save("b", 1, b"%%EOF other").await, StatusCode::CONFLICT);
+        assert_eq!(save("a", 3, b"%%EOF third").await, StatusCode::OK);
+        // This one was on its way for longer than the one after it.
+        assert_eq!(save("a", 2, b"%%EOF second").await, StatusCode::CONFLICT);
+        let kept = app.get("/books/1/file.pdf").await.body;
+        assert_eq!(kept, [SAMPLE_PDF, b"%%EOF third"].concat());
+
+        // Once someone else has changed the book, it counts as outdated.
+        app.htmx("DELETE", "/api/books/1/annotated.pdf").await;
+        assert_eq!(save("b", 2, b"%%EOF other").await, StatusCode::OK);
+        assert_eq!(save("a", 4, b"%%EOF fourth").await, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 //! `DATA_DIR/annotated`. The library and the converted PDFs stay as they are, so the original is
 //! always there to go back to.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,12 +51,20 @@ impl AppState {
     }
 }
 
+/// Which browser tab saved a book last, and what came out of it.
+pub struct LastSave {
+    pub tab: String,
+    /// The tab counts its saves.
+    pub number: u32,
+    pub version: String,
+}
+
 #[derive(Clone)]
 pub struct AnnotatedPdfs {
     dir: PathBuf,
     calibre_dir: PathBuf,
     state: StateStore,
-    changing: Arc<Mutex<()>>,
+    last_saves: Arc<Mutex<HashMap<i64, LastSave>>>,
 }
 
 impl AnnotatedPdfs {
@@ -66,7 +75,7 @@ impl AnnotatedPdfs {
             dir,
             calibre_dir: calibre_dir.to_path_buf(),
             state,
-            changing: Arc::default(),
+            last_saves: Arc::default(),
         }
     }
 
@@ -93,8 +102,8 @@ impl AnnotatedPdfs {
     }
 
     /// Hold the result while checking the current copy and then changing it.
-    pub fn lock(&self) -> MutexGuard<'_, ()> {
-        self.changing.lock().expect("annotations mutex poisoned")
+    pub fn lock(&self) -> MutexGuard<'_, HashMap<i64, LastSave>> {
+        self.last_saves.lock().expect("annotations mutex poisoned")
     }
 
     pub fn new_file(&self) -> std::io::Result<TempPath> {
