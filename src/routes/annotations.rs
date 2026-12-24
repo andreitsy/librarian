@@ -56,7 +56,13 @@ pub async fn save(
     let Some(book) = snap.get_book(book_id) else {
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
     };
-    match save_copy(&state, book, &query, body).await {
+    let mut body = Limited::new(body, MAX_UPLOAD_BYTES);
+    let saved = save_copy(&state, book, &query, &mut body).await;
+    if saved.is_err() {
+        // Browsers miss an answer that comes while they are still sending.
+        while let Some(Ok(_)) = body.frame().await {}
+    }
+    match saved {
         Ok(()) => {
             info!(book_id, "saved annotations");
             current_version(&state, book).into_response()
@@ -76,7 +82,7 @@ async fn save_copy(
     state: &AppState,
     book: &Book,
     query: &SaveQuery,
-    body: Body,
+    body: &mut Limited<Body>,
 ) -> Result<(), SaveError> {
     let current = || {
         let pdf = state.readable_pdf(book);
@@ -104,7 +110,6 @@ async fn save_copy(
     }
     let mut file = tokio::fs::File::from_std(file);
 
-    let mut body = Limited::new(body, MAX_UPLOAD_BYTES);
     let mut received = 0;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| SaveError::Unusable("the upload was interrupted"))?;
@@ -183,8 +188,12 @@ fn current_version(state: &AppState, book: &Book) -> Json<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::Body;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use axum::body::{Body, Bytes};
     use axum::http::{Request, StatusCode};
+    use http_body_util::{BodyExt, Full};
 
     use crate::test_support::{names_in, TestApp, TestResponse, SAMPLE_PDF};
 
@@ -268,6 +277,21 @@ mod tests {
         let replaced = save(&app, 1, &current, 0, &mine).await;
         assert_eq!(replaced.status, StatusCode::OK);
         assert_eq!(app.get("/books/1/file.pdf").await.body, mine);
+    }
+
+    #[tokio::test]
+    async fn a_refused_upload_is_read_all_the_same() {
+        let app = TestApp::new(&[]);
+        let read = Arc::new(AtomicBool::new(false));
+        let reading = Arc::clone(&read);
+        let body = Full::new(Bytes::from_static(NOTE)).map_frame(move |part| {
+            reading.store(true, Ordering::Relaxed);
+            part
+        });
+        let req = Request::put("/api/books/1/annotated.pdf?base=outdated");
+        let refused = app.send(req.body(Body::new(body)).unwrap()).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(read.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
