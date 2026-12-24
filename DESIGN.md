@@ -165,7 +165,7 @@ When a user opens `/read/{id}`:
 4. **Needs conversion** (`DJVU` > `EPUB` > `FB2` > `PS` priority order):
    - `/read/{id}` renders a clean HTMX conversion interstitial ("Converting to PDF…") that polls `GET /read/{id}/status` every 1s and auto-transitions into the PDF.js reader as soon as conversion finishes.
    - **Single-flight deduplication**: A shared job map (`Mutex<HashMap<BookId, ConversionState>>`) ensures concurrent requests for the same book share one conversion subprocess, guarded by a global semaphore (`MAX_CONCURRENT_CONVERSIONS=2`) so host CPU/RAM stay bounded.
-   - **Atomic output**: Subprocess writes into a folder of its own, `/data/pdf-cache/.tmp-{n}/`, and the PDF is atomically `rename()`d to `/data/pdf-cache/{id}.pdf` on exit code `0`. The folder is always deleted afterwards, or at the next start.
+   - **Atomic output**: Subprocess writes into a folder of its own, `/data/pdf-cache/.tmp-…/`, and the PDF is atomically `rename()`d to `/data/pdf-cache/{id}.pdf` on exit code `0`. The folder is always deleted afterwards, or at the next start.
    - **DjVu outline preservation** (`src/djvu_outline.rs`): After `ddjvu` produces the PDF, Librarian extracts the DjVu file's native `NAVM` outline with `djvused -u -e print-outline` (and `djvused -u -e ls` when entries target page filenames) and injects UTF-16BE `pdfmark` bookmarks via Ghostscript (`gs -sDEVICE=pdfwrite -dPassThroughJPEGImages=true`). If `djvused` or `gs` is missing, times out, or fails, conversion falls back cleanly to the converted PDF without outlines.
    - **Time limit**: After `CONVERSION_TIMEOUT_SECS` (default `900`), the subprocess is stopped and the page offers to try again.
 

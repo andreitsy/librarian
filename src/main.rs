@@ -81,6 +81,8 @@ async fn run_server(config: Config) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.pdf_cache_dir)?;
     std::fs::create_dir_all(&config.cover_cache_dir)?;
 
+    local_books::remove_interrupted_uploads(&config.data_dir);
+
     let state_store = StateStore::open(&config.state_db)?;
     let catalog = CatalogStore::new(
         config.metadata_db.clone(),
