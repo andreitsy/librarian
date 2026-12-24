@@ -58,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
     let converter = PdfConverter::new(config.clone(), state_store.clone());
     let annotations =
         AnnotatedPdfs::new(&config.data_dir, &config.calibre_dir, state_store.clone());
+    annotations.migrate_unrecorded(&catalog.snapshot());
 
     let bind_addr = config.bind_addr;
     info!(
