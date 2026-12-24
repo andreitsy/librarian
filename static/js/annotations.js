@@ -123,7 +123,7 @@
             .catch((error) => {
                 failure = error.message;
                 savedChanges = null; // unknown: perhaps only the answer was lost
-                if (error instanceof RangeError || error.tooLarge) {
+                if (error.tooLarge || isOutOfMemory(error)) {
                     tooLarge = true;
                 } else {
                     nextSaveAt = Date.now() + RETRY_AFTER_MS;
@@ -135,6 +135,15 @@
             });
         render();
         await saving;
+    }
+
+    /**
+     * Whether the browser could not allocate the PDF. The error comes from the viewer's frame, so it is
+     * no `RangeError` of this page, or from its worker, where PDF.js wraps it and only keeps the text.
+     */
+    function isOutOfMemory(error) {
+        const text = `${error.name}: ${error.message} ${error.details || ""}`;
+        return /RangeError|out of memory|allocation size overflow/i.test(text) && !/call stack/i.test(text);
     }
 
     async function upload() {
