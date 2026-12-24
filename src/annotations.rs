@@ -146,6 +146,14 @@ impl AnnotatedPdfs {
         remove_leftovers(&dir);
         remove_leftovers(&backups_dir);
         remove_library_leftovers(&pending_dir, calibre_dir);
+        Self::new_without_cleanup(data_dir, calibre_dir, state)
+    }
+
+    /// Construct an annotation store without sweeping leftover `.tmp-*` files (safe for CLI runs).
+    pub fn new_without_cleanup(data_dir: &Path, calibre_dir: &Path, state: StateStore) -> Self {
+        let dir = data_dir.join("annotated");
+        let backups_dir = data_dir.join("library-backups");
+        let pending_dir = data_dir.join("pending-write-backs");
         let store = Self {
             dir,
             backups_dir,

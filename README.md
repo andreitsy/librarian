@@ -12,7 +12,8 @@ See [DESIGN.md](DESIGN.md) for the full architecture, database schema, conversio
 - **Annotations that leave the library alone**: Highlight, write and draw with the viewer's own tools. Changes are saved as you go (or with `Ctrl+S`) into a copy under `DATA_DIR/annotated`. The book's page lets you download the annotated PDF or go back to the original.
 - **Notes**: Write Markdown notes on a book or on one of its pages, in the reader's sidebar or on the book's page. Download them, together with the bookmarks, as a Markdown file with front matter for Obsidian or similar tools.
 - **Editable metadata**: Change the title, authors, tags, series, rating or description of a book. Search, filters and lists follow. Librarian keeps the changes itself, and the Calibre library is not modified.
-- **Unified PDF reading for all books**: Native HTTP `Range` (`206 Partial Content`) streaming for PDFs, plus on-demand cached conversion to PDF for `DJVU` (`ddjvu`), `EPUB` & `FB2` (`mutool`), and `PS` (`ps2pdf`).
+- **Unified PDF reading for all books**: Native HTTP `Range` (`206 Partial Content`) streaming for PDFs, plus on-demand cached conversion to PDF for `DJVU` (`ddjvu`, preserving native outlines via `djvused` + `gs`), `EPUB` & `FB2` (`mutool`), and `PS` (`ps2pdf`).
+- **Full CLI & JSON REST API**: Manage the library from the terminal — add/remove books (in Librarian's writable `DATA_DIR/books/` store without modifying Calibre), search/filter, download originals/PDFs/annotated copies, convert formats, edit metadata, update progress, favorites, bookmarks, notes (including Obsidian Markdown export), and annotations — in either direct local mode or remote HTTP mode (`--url` / `LIBRARIAN_URL`).
 - **Pure Rust SSR + HTMX**: Single compiled binary (`Axum` + `Askama` + `rusqlite`), zero Node.js/npm build pipeline, and zero external CDN requests.
 
 ## Project Layout
@@ -40,7 +41,7 @@ Settings resolve in the following order (highest to lowest):
 
 1. **CLI arguments** (both `./start.sh --port ... --calibre-dir ...` and `librarian --port ... --calibre-dir ...`)
 2. **Caller environment variables** (`CALIBRE_DIR=/books LIBRARIAN_PORT=9000 ./start.sh`)
-3. **`.env` file** (a copy of `.env.example`). `start.sh` and `stop.sh` read the one given with `--env-file <path>`, otherwise `./.env`, otherwise `~/.config/librarian/.env`, which keeps your settings out of the checkout. Docker Compose on its own only reads `./.env`, and the `librarian` binary reads none.
+3. **`.env` file** (a copy of `.env.example`). `start.sh`, `stop.sh`, and CLI subcommands read the one given with `--env-file <path>`, otherwise `LIBRARIAN_ENV_FILE`, otherwise `./.env`, otherwise `~/.config/librarian/.env`, which keeps your settings out of the checkout. Docker Compose on its own only reads `./.env`, and the bare server binary reads `.env` only when `--env-file` is passed.
 4. **Built-in portable defaults**
 
 ### Key Parameters (`.env`)
@@ -72,6 +73,7 @@ Settings resolve in the following order (highest to lowest):
 | `MUTOOL_BIN` / `PS2PDF_BIN` | `mutool` / `ps2pdf` | `mutool` and `ps2pdf` executable paths |
 | `ANNOTATION_WRITE_BACK` | `false` | Opt-in button on book pages to write annotated PDFs back into the Calibre library (also requires mounting `CALIBRE_DIR` writable) |
 | `RUST_LOG` | `librarian=info,tower_http=info` | Log levels. `librarian=debug,tower_http=debug` also logs every request |
+| `LIBRARIAN_URL` | *(empty)* | Optional base URL (e.g. `http://127.0.0.1:8085`) for remote CLI mode; unset = direct local mode |
 
 ## Quickstart
 
@@ -94,7 +96,58 @@ cp .env.example ~/.config/librarian/.env
 
 ### Backup
 
-Everything you add is in `DATA_DIR`. Back up `state.db*`, `annotated/`, and (if write-back is used) `library-backups/`, ideally while Librarian is stopped. The caches are rebuilt when needed.
+Everything you add is in `DATA_DIR`. Back up `state.db*`, `books/`, `annotated/`, and (if write-back is used) `library-backups/`, ideally while Librarian is stopped. The caches are rebuilt when needed.
+
+### CLI Usage
+
+The same `librarian` binary runs the web server by default (`librarian` or `librarian serve [OPTIONS]`) and provides subcommands for all library operations. CLI subcommands auto-load `./.env` or `~/.config/librarian/.env` (override with `--env-file`).
+
+- **Direct local mode (default):** operates directly on `CALIBRE_DIR` (`:ro`) and `DATA_DIR` (`state.db`, `books/`, `annotated/`, `pdf-cache/`). Changes to local books and metadata are picked up automatically by a running server.
+- **Remote HTTP mode:** pass `--url <URL>` or set `LIBRARIAN_URL` to talk to a running Librarian server (e.g. inside Docker or over Tailscale). Pass `--local` to force direct local mode even when `LIBRARIAN_URL` is set.
+- **Writable book store:** `librarian add <file>` stores books under `DATA_DIR/books/<id>/` and indexes them in `state.db`, merged seamlessly into the catalog and Web UI while keeping `CALIBRE_DIR` strictly read-only. `librarian remove <id>` only deletes Librarian-added local books and refuses Calibre books.
+- Pass `--json` on any command for machine-readable output, or `-h` / `librarian help <cmd>` for full flags.
+
+```bash
+# Status, search, browse, inspect
+librarian status
+librarian search "quantum" --format PDF --sort title
+librarian show 42
+librarian authors "doe"
+librarian tags
+librarian series
+
+# Add & remove books (stored in DATA_DIR/books/, Calibre stays read-only)
+librarian add ./paper.pdf --title "Quantum Notes" --authors "Jane Doe & John Smith" --tags "Physics, Notes" --cover ./cover.jpg
+librarian add ./paper.epub --book-id 1000000      # attach another format to a local book
+librarian remove 1000000
+
+# Download & convert
+librarian download 42 -o ./book.pdf
+librarian download 42 --pdf -o ./readable.pdf     # converts on demand if non-PDF
+librarian download 42 --annotated -o ./annotated.pdf
+librarian download 42 --format DJVU -o -          # stream to stdout
+librarian convert 19 -o ./converted.pdf --force
+
+# Metadata, reading progress, favorites, bookmarks, notes
+librarian edit 42 --title "New Title" --tags "Physics, Favorites" --rating 5
+librarian edit 42 --reset
+librarian progress 42 --page 15 --total 120 --zoom page-width
+librarian favorite 42 --on
+librarian bookmark add 42 --page 15 --label "Key theorem"
+librarian bookmarks 42
+librarian note add 42 --page 15 "Summary in **Markdown**"
+librarian notes export 42 -o ./quantum-notes.md
+
+# Annotations management
+librarian annotations list
+librarian annotations status 42
+librarian annotations import 42 ./marked-up.pdf
+librarian annotations export 42 -o ./backup-annotated.pdf
+librarian annotations discard 42
+
+# Remote mode against a running server
+librarian --url http://127.0.0.1:8085 search "physics" --json
+```
 
 ### Native Rust Binary (development)
 

@@ -386,6 +386,9 @@ pub async fn write_back(
         )
             .into_response();
     }
+    if book.is_local() {
+        return (StatusCode::CONFLICT, "This book is not in the Calibre library.").into_response();
+    }
     let Some(format) = book.preferred_readable_format() else {
         return (StatusCode::CONFLICT, "This book has no readable format.").into_response();
     };
@@ -1049,6 +1052,19 @@ mod tests {
         assert_eq!(names_in(&folder), ["notes.pdf"]);
         assert_eq!(names_in(&app.dir.join("data/library-backups")).len(), 1);
         assert_eq!(names_in(&app.dir.join("data/pending-write-backs")), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn write_back_is_only_for_books_of_the_library() {
+        let app = TestApp::new(&[("ANNOTATION_WRITE_BACK", "true")]);
+        let add = Request::post("/api/books?filename=added.pdf");
+        let added = app.send(add.body(Body::from(SAMPLE_PDF)).unwrap()).await;
+        let (id, uuid) = (added.json()["id"].as_i64().unwrap(), added.json()["uuid"].clone());
+        app.open(id).await.save(NOTE).await;
+
+        assert!(write_back_url(&app, id).await.is_none());
+        let url = format!("/api/books/{id}/annotated.pdf/write-back?uuid={}", uuid.as_str().unwrap());
+        assert_eq!(app.htmx("POST", &url).await.status, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

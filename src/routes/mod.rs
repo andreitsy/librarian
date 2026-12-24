@@ -78,6 +78,35 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // State & Telemetry API
         .route("/healthz", get(api::healthz))
         .route("/api/status", get(api::api_status))
+        .route("/api/authors", get(api::list_authors_api))
+        .route("/api/tags", get(api::list_tags_api))
+        .route("/api/series", get(api::list_series_api))
+        .route("/api/annotations", get(api::list_annotations_api))
+        .route("/api/books", get(api::list_books_api).post(api::add_book_api))
+        .route(
+            "/api/books/{id}",
+            get(api::get_book_api).delete(api::delete_book_api),
+        )
+        .route("/api/books/{id}/formats", post(api::add_book_format_api))
+        .route("/api/books/{id}/cover", put(api::set_book_cover_api))
+        .route(
+            "/api/books/{id}/metadata",
+            get(api::get_metadata_api)
+                .put(api::put_metadata_api)
+                .delete(api::delete_metadata_api),
+        )
+        .route(
+            "/api/books/{id}/convert",
+            get(api::get_convert_api).post(api::start_convert_api),
+        )
+        .route(
+            "/api/books/{id}/notes",
+            get(api::list_notes_api).post(api::add_note_api),
+        )
+        .route(
+            "/api/books/{id}/notes/{note_id}",
+            put(api::update_note_api).delete(api::delete_note_api),
+        )
         .route(
             "/api/books/{id}/progress",
             get(api::get_progress)
@@ -99,7 +128,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(api::list_bookmarks).post(api::add_bookmark),
         )
         .route("/api/bookmarks/{bookmark_id}", delete(api::delete_bookmark))
-        .route("/api/books/{id}/favorite", post(api::toggle_favorite))
+        .route(
+            "/api/books/{id}/favorite",
+            post(api::toggle_favorite).put(api::set_favorite_api),
+        )
         .merge(static_files);
 
     let app = if base_path.is_empty() {

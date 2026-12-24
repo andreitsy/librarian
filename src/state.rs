@@ -4,14 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::calibre::CatalogSnapshot;
 use crate::time_util::{format_rfc3339, now_rfc3339};
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadingProgress {
@@ -46,7 +46,7 @@ pub struct Bookmark {
 }
 
 /// A comment on a book or on one of its pages.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Note {
     pub id: i64,
     pub page: Option<i64>,
@@ -69,6 +69,36 @@ pub enum DeleteNoteResult {
     Deleted,
     NotFound,
     Conflict,
+}
+
+/// A book added directly to Librarian (stored under `DATA_DIR/books/<id>/`), keeping Calibre `:ro`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalBookRecord {
+    pub id: i64,
+    pub uuid: String,
+    pub title: String,
+    pub title_sort: String,
+    pub authors: String,
+    pub author_sort: String,
+    pub tags: String,
+    pub series: Option<String>,
+    pub series_index: f64,
+    pub publisher: Option<String>,
+    pub languages: String,
+    pub rating: Option<i64>,
+    pub pubdate: String,
+    pub comment_text: String,
+    pub has_cover: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A format file attached to a Librarian-managed local book.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalBookFormatRecord {
+    pub format: String,
+    pub filename: String,
+    pub size: u64,
 }
 
 /// A field of a book's metadata that has another value than in Calibre. See `metadata.rs`.
@@ -369,6 +399,198 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn catalog_revision(&self) -> Result<i64> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        let rev: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'catalog_revision'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(rev.and_then(|s| s.parse().ok()).unwrap_or(0))
+    }
+
+    pub fn next_local_book_id(&self, min_id: i64) -> Result<i64> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        let current_max: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM local_books",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(current_max.max(min_id - 1) + 1)
+    }
+
+    pub fn list_local_books(&self) -> Result<Vec<(LocalBookRecord, Vec<LocalBookFormatRecord>)>> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, uuid, title, title_sort, authors, author_sort, tags, series,
+                    series_index, publisher, languages, rating, pubdate, comment_text,
+                    has_cover, created_at, updated_at
+             FROM local_books
+             ORDER BY id DESC",
+        )?;
+        let books: Vec<LocalBookRecord> = stmt
+            .query_map([], |r| {
+                Ok(LocalBookRecord {
+                    id: r.get(0)?,
+                    uuid: r.get(1)?,
+                    title: r.get(2)?,
+                    title_sort: r.get(3)?,
+                    authors: r.get(4)?,
+                    author_sort: r.get(5)?,
+                    tags: r.get(6)?,
+                    series: r.get(7)?,
+                    series_index: r.get(8)?,
+                    publisher: r.get(9)?,
+                    languages: r.get(10)?,
+                    rating: r.get(11)?,
+                    pubdate: r.get(12)?,
+                    comment_text: r.get(13)?,
+                    has_cover: r.get::<_, i64>(14)? != 0,
+                    created_at: r.get(15)?,
+                    updated_at: r.get(16)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        let mut fmt_stmt = conn.prepare(
+            "SELECT book_id, format, filename, size
+             FROM local_book_formats
+             ORDER BY format ASC",
+        )?;
+        let mut fmts_by_book: HashMap<i64, Vec<LocalBookFormatRecord>> = HashMap::new();
+        let rows = fmt_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                LocalBookFormatRecord {
+                    format: r.get(1)?,
+                    filename: r.get(2)?,
+                    size: r.get::<_, i64>(3)?.max(0) as u64,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (bid, fmt) = row?;
+            fmts_by_book.entry(bid).or_default().push(fmt);
+        }
+
+        Ok(books
+            .into_iter()
+            .map(|b| {
+                let fmts = fmts_by_book.remove(&b.id).unwrap_or_default();
+                (b, fmts)
+            })
+            .collect())
+    }
+
+    pub fn insert_local_book(
+        &self,
+        book: &LocalBookRecord,
+        format: &LocalBookFormatRecord,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("state db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO local_books (
+                id, uuid, title, title_sort, authors, author_sort, tags, series,
+                series_index, publisher, languages, rating, pubdate, comment_text,
+                has_cover, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                book.id,
+                book.uuid,
+                book.title,
+                book.title_sort,
+                book.authors,
+                book.author_sort,
+                book.tags,
+                book.series,
+                book.series_index,
+                book.publisher,
+                book.languages,
+                book.rating,
+                book.pubdate,
+                book.comment_text,
+                i64::from(book.has_cover),
+                book.created_at,
+                book.updated_at,
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO local_book_formats (book_id, format, filename, size)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![book.id, format.format, format.filename, format.size as i64],
+        )?;
+        bump_catalog_revision(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_local_book_format(
+        &self,
+        book_id: i64,
+        format: &LocalBookFormatRecord,
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let mut conn = self.conn.lock().expect("state db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO local_book_formats (book_id, format, filename, size)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![book_id, format.format, format.filename, format.size as i64],
+        )?;
+        tx.execute(
+            "UPDATE local_books SET updated_at = ?2 WHERE id = ?1",
+            params![book_id, now],
+        )?;
+        bump_catalog_revision(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_local_book_has_cover(&self, book_id: i64, has_cover: bool) -> Result<()> {
+        let now = now_rfc3339();
+        let mut conn = self.conn.lock().expect("state db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE local_books SET has_cover = ?2, updated_at = ?3 WHERE id = ?1",
+            params![book_id, i64::from(has_cover), now],
+        )?;
+        bump_catalog_revision(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_local_book(&self, book_id: i64, book_uuid: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("state db mutex poisoned");
+        let tx = conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM local_books WHERE id = ?1 AND uuid = ?2",
+            params![book_id, book_uuid],
+        )?;
+        if deleted > 0 {
+            for table in [
+                "reading_progress",
+                "bookmarks",
+                "notes",
+                "favorites",
+                "metadata_overrides",
+                "annotated_pdfs",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE book_id = ?1 AND book_uuid = ?2"),
+                    params![book_id, book_uuid],
+                )?;
+            }
+            tx.execute("DELETE FROM pdf_cache WHERE book_id = ?1", params![book_id])?;
+            bump_catalog_revision(&tx)?;
+        }
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
     pub fn list_bookmarks(&self, book_id: i64, book_uuid: &str) -> Result<Vec<Bookmark>> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         let mut stmt = conn.prepare(
@@ -442,6 +664,13 @@ impl StateStore {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn get_note(&self, book_id: i64, book_uuid: &str, id: i64) -> Result<Option<Note>> {
+        Ok(self
+            .list_notes(book_id, book_uuid)?
+            .into_iter()
+            .find(|note| note.id == id))
     }
 
     pub fn add_note(
@@ -580,16 +809,20 @@ impl StateStore {
                 )?,
             };
         }
+        bump_catalog_revision(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn delete_overrides(&self, book_id: i64, book_uuid: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("state db mutex poisoned");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("state db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
             "DELETE FROM metadata_overrides WHERE book_id = ?1 AND book_uuid = ?2",
             params![book_id, book_uuid],
         )?;
+        bump_catalog_revision(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -638,6 +871,38 @@ impl StateStore {
             )?;
             Ok(true)
         }
+    }
+
+    pub fn set_favorite(&self, book_id: i64, book_uuid: &str, favorite: bool) -> Result<bool> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        if favorite {
+            conn.execute(
+                "INSERT OR IGNORE INTO favorites (book_id, book_uuid, created_at) VALUES (?1, ?2, ?3)",
+                params![book_id, book_uuid, now_rfc3339()],
+            )?;
+            Ok(true)
+        } else {
+            conn.execute(
+                "DELETE FROM favorites WHERE book_id = ?1 AND book_uuid = ?2",
+                params![book_id, book_uuid],
+            )?;
+            Ok(false)
+        }
+    }
+
+    pub fn delete_pdf_cache(&self, book_id: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        let filename: Option<String> = conn
+            .query_row(
+                "SELECT cache_filename FROM pdf_cache WHERE book_id = ?1",
+                params![book_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if filename.is_some() {
+            conn.execute("DELETE FROM pdf_cache WHERE book_id = ?1", params![book_id])?;
+        }
+        Ok(filename)
     }
 
     pub fn get_pdf_cache(&self, book_id: i64) -> Result<Option<PdfCacheEntry>> {
@@ -801,11 +1066,17 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let steps: &[MigrationStep] = &[
         (1, migrate_v1_initial_schema),
         (2, migrate_v2_book_uuids_and_note_version),
+        (3, migrate_v3_local_books),
     ];
 
     for &(target, step) in steps {
         if current < target {
-            let tx = conn.transaction()?;
+            // The CLI and the server can open the database at the same time.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now_at: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if now_at >= target {
+                continue;
+            }
             step(&tx).with_context(|| format!("failed to migrate state.db to version {target}"))?;
             tx.pragma_update(None, "user_version", target)?;
             tx.commit()?;
@@ -971,6 +1242,54 @@ fn migrate_v2_book_uuids_and_note_version(tx: &Transaction<'_>) -> Result<()> {
          WHERE book_uuid = '';
          DROP INDEX IF EXISTS idx_notes_book;
          CREATE INDEX idx_notes_book ON notes(book_id, book_uuid, page, id);",
+    )?;
+    Ok(())
+}
+
+/// Books added to Librarian itself, and a counter that tells other processes that the catalog changed.
+fn migrate_v3_local_books(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (
+             key           TEXT PRIMARY KEY,
+             value         TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS local_books (
+             id            INTEGER PRIMARY KEY,
+             uuid          TEXT NOT NULL UNIQUE,
+             title         TEXT NOT NULL,
+             title_sort    TEXT NOT NULL,
+             authors       TEXT NOT NULL DEFAULT '',
+             author_sort   TEXT NOT NULL DEFAULT '',
+             tags          TEXT NOT NULL DEFAULT '',
+             series        TEXT,
+             series_index  REAL NOT NULL DEFAULT 1.0,
+             publisher     TEXT,
+             languages     TEXT NOT NULL DEFAULT '',
+             rating        INTEGER,
+             pubdate       TEXT NOT NULL DEFAULT '',
+             comment_text  TEXT NOT NULL DEFAULT '',
+             has_cover     INTEGER NOT NULL DEFAULT 0,
+             created_at    TEXT NOT NULL,
+             updated_at    TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS local_book_formats (
+             book_id       INTEGER NOT NULL REFERENCES local_books(id) ON DELETE CASCADE,
+             format        TEXT NOT NULL,
+             filename      TEXT NOT NULL,
+             size          INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (book_id, format)
+         );",
+    )?;
+    Ok(())
+}
+
+fn bump_catalog_revision(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('catalog_revision', '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+        [],
     )?;
     Ok(())
 }

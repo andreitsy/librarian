@@ -114,6 +114,9 @@ User data is keyed by `(book_id, book_uuid)` so a sync conflict or another libra
 | `metadata_overrides` | `(book_id, book_uuid, field)` | Edited field value as text, when it was edited |
 | `favorites` | `(book_id, book_uuid)` | When it was added |
 | `annotated_pdfs` | `(book_id, book_uuid)` | Format, modification time and size of the file that was annotated |
+| `local_books` | book added to Librarian | UUID and metadata; its `book_id` starts at 1,000,000 |
+| `local_book_formats` | `(book_id, format)` | Name and size of the file |
+| `meta` | setting | `catalog_revision`, counted up when added books or edited metadata change, so that the server notices changes made by the CLI |
 | `pdf_cache` | converted book | Format, modification time and size of its source; name and size of the PDF; when it was last opened |
 
 ### 3.3 Disk Cache Directories (`/data`)
@@ -121,6 +124,7 @@ User data is keyed by `(book_id, book_uuid)` so a sync conflict or another libra
 ```text
 /data/
 ├── state.db              # Reading progress, bookmarks, notes, edited metadata, favorites, cache index
+├── books/                # Books added to Librarian: {book_id}/{name}.{format}, {book_id}/cover.jpg
 ├── annotated/            # Annotated copies of books: {book_id}-{uuid}.pdf
 ├── library-backups/      # Preserved library PDFs saved before non-prefix write-back (when enabled)
 ├── pdf-cache/            # Converted non-PDF books: {book_id}.pdf
@@ -218,6 +222,15 @@ Requests that would change something are refused if they come from another websi
 | `DELETE /api/books/{id}/annotated.pdf` | Discard the annotated copy (`v` and `uuid` must match the current copy, else `409`) |
 | `POST /api/books/{id}/annotated.pdf/write-back` | Opt-in (`ANNOTATION_WRITE_BACK`): write the annotated copy back to the library PDF (`v`, `uuid`, optional `keep_previous=true`) |
 | `GET /api/books/{id}/pdf-version` | The PDF that `/books/{id}/file.pdf` serves now: its `version`, whether it is `annotated`, and the `source` it was made from (format, modification time and size of the book's own file) |
+| `GET /api/books`, `GET /api/books/{id}` | Search (`q`, `author`, `tag`, `series`, `format`, `status`, `sort`, `page`, `limit`), and everything about one book |
+| `POST /api/books` | Add a book to `/data/books/`: the file is the request body, the metadata the query |
+| `DELETE /api/books/{id}` | Remove an added book. `403` for Calibre's books, also for the next two |
+| `POST /api/books/{id}/formats`, `PUT /api/books/{id}/cover` | Add or replace a file or the cover of an added book |
+| `GET/PUT/DELETE /api/books/{id}/metadata` | Read, edit or reset the edited metadata |
+| `GET/POST /api/books/{id}/convert` | State of the conversion, or start it (`force=true` converts again) |
+| `GET/POST /api/books/{id}/notes`, `PUT/DELETE .../notes/{note_id}` | Notes as JSON. A change can send the `version` it is based on, and gets `409` if there is a newer one |
+| `GET /api/authors`, `/api/tags`, `/api/series`, `/api/annotations` | Lists for the CLI |
+| `PUT /api/books/{id}/favorite` | Set the favorite status to `{ favorite }` |
 | `GET /healthz` | Lightweight `200 OK` (`ok`) for Docker `HEALTHCHECK` and `start.sh` readiness loop |
 | `GET /api/status` | Detailed JSON telemetry (`status`, `books_total`, `formats`, `in_progress_count`, `cached_pdfs`, `cache_bytes`, `calibre_readable`, `catalog_loaded_at`) |
 
@@ -256,6 +269,8 @@ librarian/
 │   ├── config.rs           # Environment variable config parser
 │   ├── calibre.rs          # Read-only metadata.db loader, mtime watcher, search/filter engine
 │   ├── state.rs            # Writable state.db (reading progress, bookmarks, favorites, cache index)
+│   ├── local_books.rs      # Books added to Librarian, in DATA_DIR/books
+│   ├── cli/                # Commands, on the files directly or over HTTP
 │   ├── annotations.rs      # Annotated copies, and which PDF a book opens with
 │   ├── converter.rs        # Single-flight async DJVU/EPUB/FB2/PS -> PDF conversion pipeline
 │   ├── djvu_outline.rs     # DjVu NAVM outline S-expression parser and Ghostscript pdfmark renderer

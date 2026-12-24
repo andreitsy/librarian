@@ -1,9 +1,11 @@
 mod annotations;
 mod calibre;
+mod cli;
 mod config;
 mod converter;
 mod covers;
 mod djvu_outline;
+mod local_books;
 mod markdown;
 mod metadata;
 mod routes;
@@ -13,6 +15,7 @@ mod temp_files;
 mod test_support;
 mod time_util;
 
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::sync::Arc;
 
@@ -22,6 +25,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::annotations::AnnotatedPdfs;
 use crate::calibre::CatalogStore;
+use crate::cli::args::{parse_invocation, Invocation};
 use crate::config::{CliAction, Config};
 use crate::converter::PdfConverter;
 use crate::routes::{build_router, AppState};
@@ -29,14 +33,42 @@ use crate::state::StateStore;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = match Config::load()? {
-        CliAction::Run(cfg) => cfg,
-        CliAction::Help(text) => {
-            println!("{text}");
-            return Ok(());
-        }
-    };
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
 
+    match parse_invocation(&raw_args)? {
+        Invocation::Help(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        Invocation::Cli(req) => {
+            if std::env::var_os("RUST_LOG").is_some() {
+                tracing_subscriber::fmt()
+                    .with_env_filter(EnvFilter::from_default_env())
+                    .with_writer(std::io::stderr)
+                    .with_ansi(std::io::stderr().is_terminal())
+                    .init();
+            }
+            let mut stdout = std::io::stdout().lock();
+            cli::run_cli(&req, &mut stdout).await
+        }
+        Invocation::Serve { args, env_file } => {
+            let mut env: HashMap<String, String> = std::env::vars().collect();
+            if let Some(path) = env_file.as_deref() {
+                cli::env_file::load_env_defaults(&mut env, Some(path))?;
+            }
+            let config = match Config::from_args_and_env(&args, &env)? {
+                CliAction::Run(cfg) => *cfg,
+                CliAction::Help(text) => {
+                    println!("{text}");
+                    return Ok(());
+                }
+            };
+            run_server(config).await
+        }
+    }
+}
+
+async fn run_server(config: Config) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -52,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
     let state_store = StateStore::open(&config.state_db)?;
     let catalog = CatalogStore::new(
         config.metadata_db.clone(),
+        config.data_dir.clone(),
         state_store.clone(),
         config.catalog_refresh_secs,
     );
