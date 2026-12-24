@@ -51,6 +51,15 @@ pub struct Note {
     pub updated_at: String,
 }
 
+/// A field of a book's metadata that has another value than in Calibre. See `metadata.rs`.
+#[derive(Clone, Debug)]
+pub struct Override {
+    pub book_id: i64,
+    pub book_uuid: String,
+    pub field: String,
+    pub value: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct PdfCacheEntry {
     pub source_format: String,
@@ -123,6 +132,15 @@ impl StateStore {
                  updated_at    TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_notes_book ON notes(book_id, page, id);
+
+             CREATE TABLE IF NOT EXISTS metadata_overrides (
+                 book_id       INTEGER NOT NULL,
+                 field         TEXT NOT NULL,
+                 value         TEXT NOT NULL,
+                 book_uuid     TEXT NOT NULL,
+                 updated_at    TEXT NOT NULL,
+                 PRIMARY KEY (book_id, field)
+             );
 
              CREATE TABLE IF NOT EXISTS favorites (
                  book_id       INTEGER PRIMARY KEY,
@@ -433,6 +451,58 @@ impl StateStore {
             params![id, book_id],
         )?;
         Ok(n > 0)
+    }
+
+    pub fn list_overrides(&self) -> Result<Vec<Override>> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT book_id, book_uuid, field, value FROM metadata_overrides")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Override {
+                book_id: r.get(0)?,
+                book_uuid: r.get(1)?,
+                field: r.get(2)?,
+                value: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Give fields of a book another value, or go back to Calibre's where the value is `None`.
+    pub fn set_overrides(
+        &self,
+        book_id: i64,
+        book_uuid: &str,
+        fields: &[(&str, Option<String>)],
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        let mut conn = self.conn.lock().expect("state db mutex poisoned");
+        let tx = conn.transaction()?;
+        for (field, value) in fields {
+            match value {
+                Some(value) => tx.execute(
+                    "INSERT OR REPLACE INTO metadata_overrides
+                         (book_id, field, value, book_uuid, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![book_id, field, value, book_uuid, now],
+                )?,
+                None => tx.execute(
+                    "DELETE FROM metadata_overrides WHERE book_id = ?1 AND field = ?2",
+                    params![book_id, field],
+                )?,
+            };
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_overrides(&self, book_id: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        conn.execute(
+            "DELETE FROM metadata_overrides WHERE book_id = ?1",
+            params![book_id],
+        )?;
+        Ok(())
     }
 
     pub fn get_favorites(&self) -> Result<HashSet<i64>> {

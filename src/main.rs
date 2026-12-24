@@ -4,6 +4,7 @@ mod config;
 mod converter;
 mod covers;
 mod markdown;
+mod metadata;
 mod routes;
 mod state;
 mod temp_files;
@@ -44,8 +45,12 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.pdf_cache_dir)?;
     std::fs::create_dir_all(&config.cover_cache_dir)?;
 
-    let catalog = CatalogStore::new(config.metadata_db.clone(), config.catalog_refresh_secs);
     let state_store = StateStore::open(&config.state_db)?;
+    let catalog = CatalogStore::new(
+        config.metadata_db.clone(),
+        state_store.clone(),
+        config.catalog_refresh_secs,
+    );
     let converter = PdfConverter::new(config.clone(), state_store.clone());
     let annotations =
         AnnotatedPdfs::new(&config.data_dir, &config.calibre_dir, state_store.clone());

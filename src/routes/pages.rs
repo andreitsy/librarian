@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use crate::calibre::{matches_query, Book, BookFormat, BookIdentifier, FacetCount};
 use crate::converter::ConversionState;
+use crate::metadata;
 use crate::routes::AppState;
 use crate::state::{Bookmark, Note, ReadingProgress};
 use crate::time_util::{format_bytes, format_rfc3339, url_encode};
@@ -153,6 +154,8 @@ struct BookDetailTemplate {
     publisher: String,
     pub_year: String,
     languages: String,
+    rating: usize,
+    changed: bool,
     comment_paragraphs: Vec<String>,
     identifiers: Vec<BookIdentifier>,
     formats: Vec<BookFormat>,
@@ -503,7 +506,7 @@ pub async fn book_detail(
     Path(book_id): Path<i64>,
 ) -> Response {
     let snap = state.catalog.snapshot();
-    let Some(book) = snap.get_book(book_id) else {
+    let (Some(book), Some(original)) = (snap.get_book(book_id), snap.get_original(book_id)) else {
         return (StatusCode::NOT_FOUND, "Book not found").into_response();
     };
 
@@ -566,6 +569,10 @@ pub async fn book_detail(
         publisher: book.publisher.clone().unwrap_or_default(),
         pub_year: book.pub_year(),
         languages: book.languages.join(", "),
+        rating: book.rating.map_or(0, |stars| stars.clamp(0, 5) as usize),
+        changed: metadata::FIELDS
+            .iter()
+            .any(|field| metadata::get(book, field) != metadata::get(original, field)),
         comment_paragraphs,
         identifiers: book.identifiers.clone(),
         formats: book.formats.clone(),

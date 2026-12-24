@@ -8,6 +8,8 @@ use rusqlite::{Connection, OpenFlags, Row};
 use serde::Serialize;
 use tracing::{info, warn};
 
+use crate::metadata;
+use crate::state::{Override, StateStore};
 use crate::time_util::{format_bytes, now_rfc3339};
 
 #[derive(Clone, Debug, Serialize)]
@@ -140,8 +142,11 @@ pub struct FacetCount {
 pub struct CatalogSnapshot {
     pub readable: bool,
     pub loaded_at: String,
+    /// The books, with the changes that were made to their metadata in Librarian.
     pub books: Vec<Book>,
     pub by_id: HashMap<i64, usize>,
+    /// The changed books as they are in Calibre.
+    originals: HashMap<i64, Book>,
     pub formats: BTreeMap<String, usize>,
     pub authors: Vec<FacetCount>,
     pub tags: Vec<FacetCount>,
@@ -155,6 +160,7 @@ impl CatalogSnapshot {
             loaded_at: now_rfc3339(),
             books: Vec::new(),
             by_id: HashMap::new(),
+            originals: HashMap::new(),
             formats: BTreeMap::new(),
             authors: Vec::new(),
             tags: Vec::new(),
@@ -164,6 +170,40 @@ impl CatalogSnapshot {
 
     pub fn get_book(&self, id: i64) -> Option<&Book> {
         self.by_id.get(&id).and_then(|&idx| self.books.get(idx))
+    }
+
+    /// A book as it is in Calibre.
+    pub fn get_original(&self, id: i64) -> Option<&Book> {
+        self.originals.get(&id).or_else(|| self.get_book(id))
+    }
+
+    /// Lay these changes over Calibre's metadata, instead of the ones from before.
+    fn set_overrides(&mut self, overrides: &[Override]) {
+        for (id, original) in self.originals.drain() {
+            self.books[self.by_id[&id]] = original;
+        }
+        for change in overrides {
+            let id = change.book_id;
+            let Some(book) = self.by_id.get(&id).map(|&idx| &mut self.books[idx]) else {
+                continue;
+            };
+            // In another library, the same ID is another book.
+            if book.uuid != change.book_uuid {
+                continue;
+            }
+            self.originals.entry(id).or_insert_with(|| book.clone());
+            if let Err(error) = metadata::set(book, &change.field, &change.value) {
+                warn!(book_id = id, %error, "ignoring an unusable change to a book's metadata");
+            }
+        }
+        for id in self.originals.keys() {
+            let book = &mut self.books[self.by_id[id]];
+            book.search_blob = search_blob(book);
+        }
+
+        self.authors = count_facets(self.books.iter().flat_map(|b| &b.authors));
+        self.tags = count_facets(self.books.iter().flat_map(|b| &b.tags));
+        self.series = count_facets(self.books.iter().filter_map(|b| b.series.as_ref()));
     }
 }
 
@@ -186,14 +226,16 @@ struct InnerCatalog {
 #[derive(Clone)]
 pub struct CatalogStore {
     metadata_db: PathBuf,
+    state: StateStore,
     refresh_interval: Duration,
     inner: Arc<RwLock<InnerCatalog>>,
 }
 
 impl CatalogStore {
-    pub fn new(metadata_db: PathBuf, refresh_secs: u64) -> Self {
+    pub fn new(metadata_db: PathBuf, state: StateStore, refresh_secs: u64) -> Self {
         let store = Self {
             metadata_db,
+            state,
             refresh_interval: Duration::from_secs(refresh_secs.max(1)),
             inner: Arc::new(RwLock::new(InnerCatalog {
                 snapshot: Arc::new(CatalogSnapshot::empty()),
@@ -228,7 +270,12 @@ impl CatalogStore {
         if matches!(stamp, Ok(stamp) if guard.last_stamp == Some(stamp)) {
             return Arc::clone(&guard.snapshot);
         }
-        match stamp.and_then(|stamp| Ok((stamp, load_snapshot(&self.metadata_db)?))) {
+        let loaded = stamp.and_then(|stamp| {
+            let mut snap = load_snapshot(&self.metadata_db)?;
+            snap.set_overrides(&self.state.list_overrides()?);
+            Ok((stamp, snap))
+        });
+        match loaded {
             Ok((stamp, snap)) => {
                 info!(
                     books = snap.books.len(),
@@ -252,6 +299,21 @@ impl CatalogStore {
             }
         }
         Arc::clone(&guard.snapshot)
+    }
+
+    /// Read the library again, as after a change in Calibre.
+    #[cfg(test)]
+    pub fn reload(&self) {
+        self.inner.write().unwrap().last_stamp = None;
+        self.refresh();
+    }
+
+    /// Show changes to the metadata of books that were just saved or discarded.
+    pub fn update_overrides(&self) -> Result<()> {
+        let mut guard = self.inner.write().expect("catalog rwlock poisoned");
+        let overrides = self.state.list_overrides()?;
+        Arc::make_mut(&mut guard.snapshot).set_overrides(&overrides);
+        Ok(())
     }
 }
 
@@ -345,7 +407,6 @@ fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
         },
     )?;
 
-    let mut author_counts: HashMap<String, usize> = HashMap::new();
     for_each_row(
         &conn,
         "authors",
@@ -357,15 +418,12 @@ fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
             let name: String = row.get(1)?;
             if let Some(&idx) = by_id.get(&row.get(0)?) {
                 // Calibre stores a comma inside an author's name as a pipe.
-                let name = name.replace('|', ",");
-                *author_counts.entry(name.clone()).or_insert(0) += 1;
-                books[idx].authors.push(name);
+                books[idx].authors.push(name.replace('|', ","));
             }
             Ok(())
         },
     )?;
 
-    let mut tag_counts: HashMap<String, usize> = HashMap::new();
     for_each_row(
         &conn,
         "tags",
@@ -374,16 +432,13 @@ fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
          JOIN tags t ON t.id = btl.tag
          ORDER BY t.name",
         |row| {
-            let name: String = row.get(1)?;
             if let Some(&idx) = by_id.get(&row.get(0)?) {
-                *tag_counts.entry(name.clone()).or_insert(0) += 1;
-                books[idx].tags.push(name);
+                books[idx].tags.push(row.get(1)?);
             }
             Ok(())
         },
     )?;
 
-    let mut series_counts: HashMap<String, usize> = HashMap::new();
     for_each_row(
         &conn,
         "series",
@@ -391,10 +446,8 @@ fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
          FROM books_series_link bsl
          JOIN series s ON s.id = bsl.series",
         |row| {
-            let name: String = row.get(1)?;
             if let Some(&idx) = by_id.get(&row.get(0)?) {
-                *series_counts.entry(name.clone()).or_insert(0) += 1;
-                books[idx].series = Some(name);
+                books[idx].series = Some(row.get(1)?);
             }
             Ok(())
         },
@@ -489,59 +542,64 @@ fn load_snapshot(metadata_db: &Path) -> Result<CatalogSnapshot> {
         },
     )?;
 
-    // Build pre-normalized search blobs for sub-millisecond search
     for book in &mut books {
-        let mut blob = String::with_capacity(256);
-        blob.push_str(&book.title);
-        blob.push(' ');
-        blob.push_str(&book.author_sort);
-        for a in &book.authors {
-            blob.push(' ');
-            blob.push_str(a);
-        }
-        for t in &book.tags {
-            blob.push(' ');
-            blob.push_str(t);
-        }
-        if let Some(s) = &book.series {
-            blob.push(' ');
-            blob.push_str(s);
-        }
-        if let Some(p) = &book.publisher {
-            blob.push(' ');
-            blob.push_str(p);
-        }
-        for id in &book.identifiers {
-            blob.push(' ');
-            blob.push_str(&id.value);
-        }
-        for f in &book.formats {
-            blob.push(' ');
-            blob.push_str(&f.format);
-        }
-        book.search_blob = blob.to_lowercase();
+        book.search_blob = search_blob(book);
     }
-
-    let authors = to_sorted_facets(author_counts);
-    let tags = to_sorted_facets(tag_counts);
-    let series = to_sorted_facets(series_counts);
 
     Ok(CatalogSnapshot {
         readable: true,
-        loaded_at: now_rfc3339(),
         books,
         by_id,
         formats: format_counts,
-        authors,
-        tags,
-        series,
+        ..CatalogSnapshot::empty()
     })
 }
 
-fn to_sorted_facets(map: HashMap<String, usize>) -> Vec<FacetCount> {
-    let mut list: Vec<FacetCount> = map
+/// Everything that a search looks through, prepared once to keep searching fast.
+fn search_blob(book: &Book) -> String {
+    let mut blob = String::with_capacity(256);
+    blob.push_str(&book.title);
+    blob.push(' ');
+    blob.push_str(&book.author_sort);
+    for a in &book.authors {
+        blob.push(' ');
+        blob.push_str(a);
+    }
+    for t in &book.tags {
+        blob.push(' ');
+        blob.push_str(t);
+    }
+    if let Some(s) = &book.series {
+        blob.push(' ');
+        blob.push_str(s);
+    }
+    if let Some(p) = &book.publisher {
+        blob.push(' ');
+        blob.push_str(p);
+    }
+    for id in &book.identifiers {
+        blob.push(' ');
+        blob.push_str(&id.value);
+    }
+    for f in &book.formats {
+        blob.push(' ');
+        blob.push_str(&f.format);
+    }
+    blob.to_lowercase()
+}
+
+/// How many books there are for each name, the most frequent first.
+fn count_facets<'a>(names: impl Iterator<Item = &'a String>) -> Vec<FacetCount> {
+    let mut counts: HashMap<&String, usize> = HashMap::new();
+    for name in names {
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    let mut list: Vec<FacetCount> = counts
         .into_iter()
-        .map(|(name, count)| FacetCount { name, count })
+        .map(|(name, count)| FacetCount {
+            name: name.clone(),
+            count,
+        })
         .collect();
     list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     list
@@ -642,7 +700,7 @@ mod tests {
             ))
             .unwrap();
 
-        let store = CatalogStore::new(db_path.clone(), 5);
+        let store = CatalogStore::new(db_path.clone(), empty_state(&dir), 5);
         let snap = store.snapshot();
         assert!(snap.readable);
         assert_eq!(snap.books.len(), 1);
@@ -672,9 +730,14 @@ mod tests {
         (dir, db)
     }
 
+    fn empty_state(dir: &Path) -> StateStore {
+        StateStore::open(&dir.join("state.db")).unwrap()
+    }
+
     /// A store that looks at the file on every call.
     fn eager_store(db: &Path) -> CatalogStore {
-        let mut store = CatalogStore::new(db.to_path_buf(), 1);
+        let state = empty_state(db.parent().unwrap());
+        let mut store = CatalogStore::new(db.to_path_buf(), state, 1);
         store.refresh_interval = Duration::ZERO;
         store
     }

@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+
+{% block title %}Edit {{ title }} — Librarian{% endblock %}
+
+{% block content %}
+<div class="breadcrumb">
+    <a href="{{ base_path }}/books/{{ id }}">← Back to the Book</a>
+</div>
+
+<section class="edit-page">
+    <h1>Edit Metadata</h1>
+    <p class="muted">Your changes are kept in Librarian. The Calibre library is not modified.</p>
+
+    <form class="edit-form" method="post" action="{{ base_path }}/books/{{ id }}/edit">
+        {% for field in fields %}
+        <div class="edit-field">
+            <label for="{{ field.name }}">{{ field.label }}{% if !field.hint.is_empty() %} <span class="muted">({{ field.hint }})</span>{% endif %}</label>
+            {% if field.name == "description" %}
+            <textarea id="description" name="description" rows="12">{{ field.value }}</textarea>
+            {% else if field.name == "rating" %}
+            <select id="rating" name="rating">
+                <option value="">Not rated</option>
+                {% for stars in 1..=5 %}
+                <option value="{{ stars }}"{% if field.value == stars.to_string() %} selected{% endif %}>{{ stars }} ★</option>
+                {% endfor %}
+            </select>
+            {% else if field.name == "series_index" %}
+            <input type="number" step="any" id="series_index" name="series_index" value="{{ field.value }}">
+            {% else %}
+            <input type="text" id="{{ field.name }}" name="{{ field.name }}" value="{{ field.value }}"{% if field.name == "series" %} list="known-series"{% endif %}>
+            {% endif %}
+            <input type="hidden" name="shown_{{ field.name }}" value="{{ field.value }}">
+            {% match field.in_calibre %}
+            {% when Some with (value) %}
+            <div class="edit-original">
+                <span class="muted">In Calibre:</span>
+                <span class="edit-original-value">{% if value.is_empty() %}nothing{% else %}{{ value }}{% endif %}</span>
+                <button type="button" class="btn btn-ghost btn-xs" data-field="{{ field.name }}" data-value="{{ value }}">Use This</button>
+            </div>
+            {% when None %}{% endmatch %}
+        </div>
+        {% endfor %}
+        <datalist id="known-series">
+            {% for name in known_series %}<option value="{{ name }}"></option>{% endfor %}
+        </datalist>
+        <div class="btn-row">
+            <button type="submit" class="btn btn-primary">Save</button>
+            <a class="btn btn-ghost" href="{{ base_path }}/books/{{ id }}">Cancel</a>
+        </div>
+    </form>
+
+    {% if changed %}
+    <button type="button"
+            class="btn btn-ghost btn-sm"
+            hx-delete="{{ base_path }}/books/{{ id }}/edit"
+            hx-confirm="Discard all your changes to this book's metadata, and use Calibre's again?">Discard All Changes</button>
+    {% endif %}
+</section>
+<script>
+    document.querySelectorAll(".edit-original button").forEach(function (button) {
+        button.addEventListener("click", function () {
+            document.getElementById(button.dataset.field).value = button.dataset.value;
+        });
+    });
+</script>
+{% endblock %}

@@ -1,6 +1,7 @@
 pub mod annotations;
 pub mod api;
 pub mod files;
+pub mod metadata;
 pub mod notes;
 pub mod pages;
 
@@ -56,6 +57,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(pages::home))
         .route("/books", get(pages::books_list))
         .route("/books/{id}", get(pages::book_detail))
+        .route(
+            "/books/{id}/edit",
+            get(metadata::form)
+                .post(metadata::save)
+                .delete(metadata::discard),
+        )
         .route("/books/{id}/notes", post(notes::add))
         .route("/books/{id}/notes.md", get(notes::export))
         .route(

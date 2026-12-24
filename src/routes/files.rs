@@ -131,7 +131,8 @@ pub async fn serve_cover(
         StatusCode::OK,
         [
             (CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=86400"),
+            // It shows the title and the authors, which can be edited.
+            (CACHE_CONTROL, "no-cache"),
         ],
         svg,
     )

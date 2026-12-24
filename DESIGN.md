@@ -50,7 +50,7 @@ flowchart LR
     subgraph Container["Docker Container: librarian (127.0.0.1:8085)"]
         AX["Axum HTTP Server (Rust)"]
         CAT["In-Memory Catalog Index\n(auto-reloads on metadata.db mtime)"]
-        STATE["SQLite State Store\n(WAL mode: progress, bookmarks, notes, favorites)"]
+        STATE["SQLite State Store\n(WAL mode: progress, bookmarks, notes, edited metadata, favorites)"]
         STREAM["Async HTTP Range Streamer\n(206 Partial Content)"]
         CONV["Single-Flight PDF Converter\n(ddjvu / mutool / ps2pdf)"]
         UI["Askama SSR + HTMX\n+ Mozilla PDF.js Viewer"]
@@ -96,6 +96,9 @@ Librarian loads normalized metadata from `metadata.db` into an `Arc<RwLock<Catal
 - **Live Hot-Reload**:
   - A `stat()` before a query, at most every `CATALOG_REFRESH_SECS` (default 5) seconds, compares `(mtime, size)` of `metadata.db`. When desktop Calibre or a sync client has updated the library, a new `CatalogSnapshot` is loaded and replaces the old one in one step.
   - If the file can't be read, the last known books stay available, `/api/status` reports `degraded`, and the reason is logged once.
+- **Metadata edited in Librarian**:
+  - Edited fields are kept in `state.db` and laid over Calibre's values whenever a snapshot is loaded or a field is edited, so search, filters, lists, sorting and file names all use them. The snapshot also keeps Calibre's version of the edited books, for the form.
+  - All other fields keep following Calibre, and so does a field that was set back to Calibre's value.
 - **Search**:
   - Finds books that contain every word of the query, in any case (Cyrillic + Latin), in `title`, `authors`, `tags`, `series`, `publisher`, `identifiers`, or `formats`. Accents are not ignored. HTMX searches while you type; a request took about 10 ms with 50,000 books.
 
@@ -108,6 +111,7 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 | `reading_progress` | book | Current page, number of pages, zoom, finished flag, time of the last change, UUID of the book |
 | `bookmarks` | bookmark | Book, page, label, when it was added |
 | `notes` | note | Book, page (none for a note on the whole book), Markdown text, when it was written and changed |
+| `metadata_overrides` | edited field of a book | Book and its UUID, field, value as text, when it was edited |
 | `favorites` | favorite book | When it was added |
 | `annotated_pdfs` | annotated book | UUID of the book; format, modification time and size of the file that was annotated |
 | `pdf_cache` | converted book | Format, modification time and size of its source; name and size of the PDF; when it was last opened |
@@ -116,7 +120,7 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 
 ```text
 /data/
-├── state.db              # Reading progress, bookmarks, notes, favorites, cache index
+├── state.db              # Reading progress, bookmarks, notes, edited metadata, favorites, cache index
 ├── annotated/            # Annotated copies of books: {book_id}.pdf
 ├── pdf-cache/            # Converted non-PDF books: {book_id}.pdf
 └── cover-cache/          # Optional covers of your own: {book_id}.jpg (Librarian only reads them)
@@ -175,6 +179,7 @@ When a user opens `/read/{id}`:
 | `GET /` | Home library view: **Continue Reading** strip + searchable/filterable book grid |
 | `GET /books` | Full or HTMX-partial book grid (`?q=`, `?tag=`, `?author=`, `?series=`, `?format=`, `?status=reading\|finished\|favorites`, `?sort=recent\|title\|author\|added`, `?page=`) |
 | `GET /books/{id}` | Book detail page: metadata, description, tags, series link, formats, bookmarks, Read & Download buttons |
+| `GET /books/{id}/edit` | Form for the metadata of a book. `POST` saves the fields that were changed in it, `DELETE` goes back to Calibre's metadata |
 | `POST /books/{id}/notes` | Add a note (`body`, `page`); returns its markup |
 | `PUT /books/{id}/notes/{note_id}` | Change a note. `seen` names the version that was changed; `409` if there is a newer one |
 | `DELETE /books/{id}/notes/{note_id}` | Delete a note |
@@ -191,7 +196,7 @@ Requests that would change something are refused if they come from another websi
 | --- | --- |
 | `GET /books/{id}/file.pdf` | Full RFC 7233 `Range` (`206 Partial Content`, `Accept-Ranges: bytes`, `Last-Modified`) async file streaming (`tower_http::services::ServeFile`), never compressed. PDF.js shows the first page without downloading an entire 100 MB textbook upfront. |
 | `GET /books/{id}/annotated.pdf` | Downloads the annotated copy as "Title (annotated).pdf" |
-| `GET /books/{id}/cover` | Serves Calibre `cover.jpg`, `{id}.jpg` from `COVER_CACHE_DIR`, or a crisp deterministic SVG book cover if none exists, with `Cache-Control: public, max-age=86400`. |
+| `GET /books/{id}/cover` | Serves Calibre `cover.jpg`, `{id}.jpg` from `COVER_CACHE_DIR`, both with `Cache-Control: public, max-age=86400`, or a crisp deterministic SVG book cover if none exists. That one shows the title and authors, so browsers ask for it every time. |
 | `GET /books/{id}/download/{fmt}` | Downloads original file (`PDF`, `DJVU`, `EPUB`, `FB2`, `MOBI`, `DOC`, `PS`) with clean filename. |
 
 ### JSON / HTMX State & Ops Endpoints
@@ -246,6 +251,7 @@ librarian/
 │   ├── annotations.rs      # Annotated copies, and which PDF a book opens with
 │   ├── converter.rs        # Single-flight async DJVU/EPUB/FB2/PS -> PDF conversion pipeline
 │   ├── covers.rs           # Deterministic SVG cover for books without one
+│   ├── metadata.rs         # Fields of a book that can be edited, as text
 │   ├── markdown.rs         # Notes as safe HTML
 │   ├── temp_files.rs       # Temporary files that never outlive their purpose
 │   ├── time_util.rs        # Dates and sizes for display
@@ -254,6 +260,7 @@ librarian/
 │       ├── mod.rs          # Router assembly
 │       ├── pages.rs        # Askama SSR + HTMX handlers (library, facets, details, reader shell)
 │       ├── annotations.rs  # Saving and discarding annotations
+│       ├── metadata.rs     # Editing metadata
 │       ├── notes.rs        # Adding, changing, deleting and exporting notes
 │       ├── files.rs        # Range-capable PDF streamer, cover endpoint, original format downloads
 │       └── api.rs          # Progress sync, bookmarks, favorites, /healthz, /api/status

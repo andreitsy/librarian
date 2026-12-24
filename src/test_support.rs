@@ -156,7 +156,11 @@ impl TestApp {
         };
         let state_store = StateStore::open(&config.state_db).unwrap();
         let state = Arc::new(AppState {
-            catalog: CatalogStore::new(config.metadata_db.clone(), config.catalog_refresh_secs),
+            catalog: CatalogStore::new(
+                config.metadata_db.clone(),
+                state_store.clone(),
+                config.catalog_refresh_secs,
+            ),
             converter: PdfConverter::new(config.clone(), state_store.clone()),
             annotations: AnnotatedPdfs::new(
                 &config.data_dir,
