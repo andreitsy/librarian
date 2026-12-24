@@ -219,6 +219,11 @@ mod tests {
         std::fs::write(&incoming_epub, b"PK\x03\x04cli-epub").unwrap();
         std::fs::write(&cover, b"\xff\xd8\xff\xd9").unwrap();
 
+        // A wrong cover is noticed before anything is added.
+        let (book, missing) = (incoming.to_str().unwrap(), "/nonexistent/cover.jpg");
+        assert!(exec(&["add", book, "--cover", missing]).await.is_err());
+        assert_eq!(exec_json(&["status"]).await["local_books_total"], 0);
+
         let added = exec_json(&[
             "add",
             incoming.to_str().unwrap(),
@@ -243,6 +248,12 @@ mod tests {
         assert_eq!(added["title"], "CLI Added Book");
         assert_eq!(added["source_origin"], "local");
         assert_eq!(added["has_cover"], true);
+
+        let epub = incoming_epub.to_str().unwrap();
+        let wrong = ["add", epub, "--book-id", &new_id_s, "--cover", missing];
+        assert!(exec(&wrong).await.is_err());
+        let unchanged = exec_json(&["show", &new_id_s]).await;
+        assert_eq!(unchanged["formats"].as_array().unwrap().len(), 1);
 
         let added_fmt = exec_json(&[
             "add",

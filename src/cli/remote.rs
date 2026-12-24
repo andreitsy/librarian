@@ -109,6 +109,15 @@ pub async fn run_remote<W: Write>(
             meta,
         } => {
             ensure!(file.is_file(), "book file not found: {}", file.display());
+            // Before anything is sent, so that a second try doesn't add the book twice.
+            let cover_file = match cover {
+                Some(path) => {
+                    ensure!(path.is_file(), "cover file not found: {}", path.display());
+                    let file = tokio::fs::File::open(path).await;
+                    Some(file.with_context(|| format!("failed to open cover {}", path.display()))?)
+                }
+                None => None,
+            };
             let filename = meta
                 .filename
                 .clone()
@@ -171,23 +180,14 @@ pub async fn run_remote<W: Write>(
                 res.json().await?
             };
 
-            if let Some(cover_path) = cover {
-                ensure!(
-                    cover_path.is_file(),
-                    "cover file not found: {}",
-                    cover_path.display()
-                );
-                let cover_file = tokio::fs::File::open(cover_path)
+            if let Some(cover_file) = cover_file {
+                let url = format!("{base}/api/books/{}/cover", detail.id);
+                let sent = client.put(url).body(reqwest::Body::from(cover_file)).send();
+                async { check(sent.await?).await }
                     .await
-                    .with_context(|| format!("failed to open cover {}", cover_path.display()))?;
-                check(
-                    client
-                        .put(format!("{base}/api/books/{}/cover", detail.id))
-                        .body(reqwest::Body::from(cover_file))
-                        .send()
-                        .await?,
-                )
-                .await?;
+                    .with_context(|| {
+                        format!("the file is saved as book #{}, but not the cover", detail.id)
+                    })?;
                 detail = fetch_book_detail(&client, base, detail.id).await?;
             }
 
