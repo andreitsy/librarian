@@ -25,7 +25,7 @@
 2. **Unified Standard PDF Viewer Experience**
    - Every readable format resolves to a standard PDF endpoint (`/books/{id}/file.pdf`).
    - Primary reader embeds **Mozilla PDF.js Full Viewer (`viewer.html`)** — providing text selection, `Ctrl+F` search with highlights, TOC/outline sidebar, page thumbnails, zoom modes, two-page odd/even book spread, rotation, print, and dark/sepia reading modes — plus **automatic page progress sync** across laptop, tablet, and phone.
-   - A 1-click **"Open in Native Tab"** button opens `/books/{id}/file.pdf#page={current_page}` directly in Chrome/Firefox's built-in PDF engine whenever raw native tab viewing is preferred.
+   - A 1-click **Raw PDF** button opens `/books/{id}/file.pdf#page={current_page}` directly in Chrome/Firefox's built-in PDF engine whenever raw native tab viewing is preferred.
 3. **Pure Rust SSR + HTMX (Zero Node/TypeScript Build Step)**
    - Backend and UI rendering live in a single compiled Rust binary (`axum` + `askama` compile-time templates + `htmx` for instant partial updates on search, tag/format filters, favorites, and conversion progress).
    - Plain vanilla JavaScript (`static/js/reader.js`) bridges `PDFViewerApplication.eventBus` events (`pagesloaded`, `pagechanging`, `scalechanging`) to auto-save reading state and manage bookmarks.
@@ -51,7 +51,7 @@ flowchart LR
         AX["Axum HTTP Server (Rust)"]
         CAT["In-Memory Catalog Index\n(auto-reloads on metadata.db mtime)"]
         STATE["SQLite State Store\n(WAL mode: progress, bookmarks, favorites)"]
-        STREAM["Async HTTP Range Streamer\n(206 Partial Content + ETag)"]
+        STREAM["Async HTTP Range Streamer\n(206 Partial Content)"]
         CONV["Single-Flight PDF Converter\n(ddjvu / mutool / ps2pdf)"]
         UI["Askama SSR + HTMX\n+ Mozilla PDF.js Viewer"]
     end
@@ -75,68 +75,40 @@ flowchart LR
 
 ## 3. Data Model & Storage Layout
 
-### 3.1 Read-Only Source: Calibre Catalog (`CatalogIndex`)
+### 3.1 Read-Only Source: Calibre Catalog (`CatalogSnapshot`)
 
-Scaling cleanly to 50,000+ books in <50 MB RAM, Librarian loads normalized metadata from `metadata.db` into an `Arc<RwLock<CatalogSnapshot>>` in memory:
+Librarian loads normalized metadata from `metadata.db` into an `Arc<RwLock<CatalogSnapshot>>` in memory. In a test with 50,000 generated books, that took half a second and about 90 MiB:
 
 - **Tables read from `metadata.db`**:
-  - `books` (`id`, `title`, `sort`, `pubdate`, `series_index`, `author_sort`, `path`, `uuid`, `has_cover`, `last_modified`)
+  - `books` (`id`, `title`, `sort`, `pubdate`, `series_index`, `author_sort`, `path`, `uuid`, `has_cover`)
   - `authors` via `books_authors_link`
   - `tags` via `books_tags_link`
   - `series` via `books_series_link`
   - `languages` via `books_languages_link`
   - `publishers` via `books_publishers_link`
   - `ratings` via `books_ratings_link`
-  - `comments` (`text` HTML description, sanitized for display)
+  - `comments` (`text` HTML description, reduced to plain text)
   - `identifiers` (`isbn`, `doi`, `arxiv`, etc.)
   - `data` (`format`, `name`, `uncompressed_size`)
-- **On-disk path resolution** (verified against live library):
+- **On-disk path resolution**:
   - Book file: `{CALIBRE_DIR}/{book.path}/{data.name}.{data.format.to_lowercase()}`
   - Cover image: `{CALIBRE_DIR}/{book.path}/cover.jpg`
 - **Live Hot-Reload**:
-  - A pre-query `stat()` check throttled to `CATALOG_REFRESH_SECS` (default 5 seconds) compares `(mtime, size)` of `metadata.db`. When desktop Calibre or a sync client updates the library, `CatalogSnapshot` reloads atomically in <10 ms with zero downtime.
-- **Fast Search**:
-  - Case-folded, Unicode-normalized (Cyrillic + Latin) search tokens across `title`, `authors`, `tags`, `series`, `identifiers`, and `formats`, enabling sub-millisecond HTMX live search (`hx-get="/books" hx-trigger="input changed delay:150ms"`).
+  - A `stat()` before a query, at most every `CATALOG_REFRESH_SECS` (default 5) seconds, compares `(mtime, size)` of `metadata.db`. When desktop Calibre or a sync client has updated the library, a new `CatalogSnapshot` is loaded and replaces the old one in one step.
+  - If the file can't be read, the last known books stay available, `/api/status` reports `degraded`, and the reason is logged once.
+- **Search**:
+  - Finds books that contain every word of the query, in any case (Cyrillic + Latin), in `title`, `authors`, `tags`, `series`, `publisher`, `identifiers`, or `formats`. Accents are not ignored. HTMX searches while you type; a request took about 10 ms with 50,000 books.
 
 ### 3.2 Writable App State: `/data/state.db` (SQLite, WAL mode)
 
-Keyed by `book_id` (plus `book_uuid` stored alongside so records can reconcile even if a book ID ever shifts):
+Everything refers to a book by its Calibre number (`book_id`), so each library needs its own `DATA_DIR`. The tables are created in `src/state.rs`:
 
-```sql
-CREATE TABLE IF NOT EXISTS reading_progress (
-    book_id       INTEGER PRIMARY KEY,
-    book_uuid     TEXT NOT NULL,
-    current_page  INTEGER NOT NULL DEFAULT 1,
-    total_pages   INTEGER,
-    zoom          TEXT DEFAULT 'page-width',
-    is_finished   INTEGER NOT NULL DEFAULT 0,
-    updated_at    TEXT NOT NULL -- RFC3339 UTC
-);
-
-CREATE TABLE IF NOT EXISTS bookmarks (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id       INTEGER NOT NULL,
-    page          INTEGER NOT NULL,
-    label         TEXT NOT NULL DEFAULT '',
-    created_at    TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id, page);
-
-CREATE TABLE IF NOT EXISTS favorites (
-    book_id       INTEGER PRIMARY KEY,
-    created_at    TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS pdf_cache (
-    book_id       INTEGER PRIMARY KEY,
-    source_format TEXT NOT NULL,
-    source_mtime  INTEGER NOT NULL,
-    source_size   INTEGER NOT NULL,
-    cache_relpath TEXT NOT NULL,
-    pdf_size      INTEGER NOT NULL,
-    created_at    TEXT NOT NULL
-);
-```
+| Table | One row per | Holds |
+| --- | --- | --- |
+| `reading_progress` | book | Current page, number of pages, zoom, finished flag, time of the last change, UUID of the book |
+| `bookmarks` | bookmark | Book, page, label, when it was added |
+| `favorites` | favorite book | When it was added |
+| `pdf_cache` | converted book | Format, modification time and size of its source; name and size of the PDF; when it was last opened |
 
 ### 3.3 Disk Cache Directories (`/data`)
 
@@ -144,11 +116,11 @@ CREATE TABLE IF NOT EXISTS pdf_cache (
 /data/
 ├── state.db              # Reading progress, bookmarks, favorites, cache index
 ├── pdf-cache/            # Converted non-PDF books: {book_id}.pdf
-└── cover-cache/          # Extracted page-1 cover thumbnails when Calibre cover.jpg is missing
+└── cover-cache/          # Optional covers of your own: {book_id}.jpg (Librarian only reads them)
 ```
 
-- **Cache invalidation**: If the source DJVU/EPUB/FB2 file's `(mtime, size)` changes in Calibre, the cached PDF is regenerated automatically.
-- **Optional cache eviction**: Configurable `MAX_PDF_CACHE_GIB` (default `10` GiB) using LRU eviction based on last access time.
+- **Cache invalidation**: If the source DJVU/EPUB/FB2 file's `(mtime, size)` changes in Calibre, the cached PDF is regenerated the next time the book is opened.
+- **Cache eviction**: Above `MAX_PDF_CACHE_MIB` (default `10240`, `0` = unlimited), the PDFs that were not opened for the longest time are deleted.
 
 ---
 
@@ -163,7 +135,8 @@ When a user opens `/read/{id}`:
 3. **Needs conversion** (`DJVU` > `EPUB` > `FB2` > `PS` priority order):
    - `/read/{id}` renders a clean HTMX conversion interstitial ("Converting to PDF…") that polls `GET /read/{id}/status` every 1s and auto-transitions into the PDF.js reader as soon as conversion finishes.
    - **Single-flight deduplication**: A shared job map (`Mutex<HashMap<BookId, ConversionState>>`) ensures concurrent requests for the same book share one conversion subprocess, guarded by a global semaphore (`MAX_CONCURRENT_CONVERSIONS=2`) so host CPU/RAM stay bounded.
-   - **Atomic output**: Subprocess writes to `/data/pdf-cache/.tmp-{id}.pdf` and atomically `rename()`s to `/data/pdf-cache/{id}.pdf` on exit code `0`.
+   - **Atomic output**: Subprocess writes into a folder of its own, `/data/pdf-cache/.tmp-{n}/`, and the PDF is atomically `rename()`d to `/data/pdf-cache/{id}.pdf` on exit code `0`. The folder is always deleted afterwards, or at the next start.
+   - **Time limit**: After `CONVERSION_TIMEOUT_SECS` (default `900`), the subprocess is stopped and the page offers to try again.
 
 | Format | Converter Command inside Container | Package (`debian:bookworm-slim`) |
 | --- | --- | --- |
@@ -184,24 +157,25 @@ When a user opens `/read/{id}`:
 | --- | --- |
 | `GET /` | Home library view: **Continue Reading** strip + searchable/filterable book grid |
 | `GET /books` | Full or HTMX-partial book grid (`?q=`, `?tag=`, `?author=`, `?series=`, `?format=`, `?status=reading\|finished\|favorites`, `?sort=recent\|title\|author\|added`, `?page=`) |
-| `GET /books/{id}` | Book detail drawer/page: metadata, description, tags, series link, formats, bookmarks, Read & Download buttons |
+| `GET /books/{id}` | Book detail page: metadata, description, tags, series link, formats, bookmarks, Read & Download buttons |
 | `GET /authors`, `/tags`, `/series` | Browse facets with book counts |
-| `GET /read/{id}` | Reader shell embedding Mozilla PDF.js (`viewer.html?file=/books/{id}/file.pdf`) + top slim bar (Back to Library, Title, Bookmark button, Dark filter toggle, **Open Raw PDF Tab** link) |
+| `GET /read/{id}` | Reader shell embedding Mozilla PDF.js (`viewer.html?file=/books/{id}/file.pdf`) + top slim bar (Back to Library, Title, Bookmark button, Dark filter toggle, **Raw PDF** link) |
 | `GET /read/{id}/status` | HTMX polling fragment during first-time DJVU/EPUB/FB2 → PDF conversion |
 
 ### Media & Streaming Routes
 
 | Method & Path | Description |
 | --- | --- |
-| `GET /books/{id}/file.pdf` | Full RFC 7233 `Range` (`206 Partial Content`, `Accept-Ranges: bytes`, `ETag`, `Content-Disposition: inline`) async file streaming (`tower_http::services::ServeFile` / custom range responder). Enables PDF.js linearized chunk loading without downloading an entire 100 MB textbook upfront. |
-| `GET /books/{id}/cover` | Serves Calibre `cover.jpg` with `Cache-Control: public, max-age=86400`, cached page-1 thumbnail, or a crisp deterministic SVG book cover if none exists. |
+| `GET /books/{id}/file.pdf` | Full RFC 7233 `Range` (`206 Partial Content`, `Accept-Ranges: bytes`, `Last-Modified`) async file streaming (`tower_http::services::ServeFile`), never compressed. PDF.js shows the first page without downloading an entire 100 MB textbook upfront. |
+| `GET /books/{id}/cover` | Serves Calibre `cover.jpg`, `{id}.jpg` from `COVER_CACHE_DIR`, or a crisp deterministic SVG book cover if none exists, with `Cache-Control: public, max-age=86400`. |
 | `GET /books/{id}/download/{fmt}` | Downloads original file (`PDF`, `DJVU`, `EPUB`, `FB2`, `MOBI`, `DOC`, `PS`) with clean filename. |
 
 ### JSON / HTMX State & Ops Endpoints
 
 | Method & Path | Description |
 | --- | --- |
-| `PUT /api/books/{id}/progress` | Upsert `{ current_page, total_pages, zoom, is_finished }` (called debounced from `reader.js` on page turn) |
+| `PUT /api/books/{id}/progress` | Upsert `{ current_page, total_pages, zoom, is_finished }` (called debounced from `reader.js` on page turn). Also accepts `POST`, for `sendBeacon`; `GET` reads it |
+| `POST /api/books/{id}/finished` | Mark as finished or unfinished (returns the updated HTMX button) |
 | `POST /api/books/{id}/bookmarks` | Add bookmark `{ page, label }`; `DELETE /api/bookmarks/{bookmark_id}` removes it |
 | `POST /api/books/{id}/favorite` | Toggle favorite status (returns updated HTMX star button) |
 | `GET /healthz` | Lightweight `200 OK` (`ok`) for Docker `HEALTHCHECK` and `start.sh` readiness loop |
@@ -215,11 +189,11 @@ When a user opens `/read/{id}`:
 
 - `axum` (`0.8`) + `tokio` (`1`, multi-thread) — HTTP routing, extractors, async I/O
 - `tower-http` (`0.6`) — `ServeDir`, `ServeFile` (native HTTP `Range` + `206` support!), `CompressionLayer`, `TraceLayer`
-- `askama` (`0.12` / `0.13`) — Compile-time type-checked HTML templates (zero runtime template parsing overhead)
+- `askama` (`0.12`) — Compile-time type-checked HTML templates (zero runtime template parsing overhead)
 - `rusqlite` (`0.32`, `bundled`) — Bundled modern SQLite C library (no host `libsqlite3` mismatch; supports `SQLITE_OPEN_READ_ONLY` URI flags and `WAL` mode)
 - `serde` + `serde_json` — API payloads & `/api/status` telemetry
 - `tracing` + `tracing-subscriber` — Structured container logs (`docker logs librarian`)
-- `anyhow` + `thiserror` — Clean error handling
+- `anyhow` — Clean error handling
 
 ### Directory Structure
 
@@ -233,13 +207,18 @@ librarian/
 ├── stop.sh                 # Stop container + remove Tailscale Serve route
 ├── DESIGN.md               # Architecture & system design specification
 ├── README.md               # Quickstart, configuration, and operations guide
+├── scripts/fetch-pdfjs.sh  # Downloads PDF.js for native runs
+├── tests/fixtures/         # Helper programs used by the tests
 ├── src/
 │   ├── main.rs             # CLI/env config, state initialization, graceful shutdown
 │   ├── config.rs           # Environment variable config parser
 │   ├── calibre.rs          # Read-only metadata.db loader, mtime watcher, search/filter engine
 │   ├── state.rs            # Writable state.db (reading progress, bookmarks, favorites, cache index)
 │   ├── converter.rs        # Single-flight async DJVU/EPUB/FB2/PS -> PDF conversion pipeline
-│   ├── covers.rs           # Calibre cover.jpg resolver + deterministic SVG fallback / page-1 cache
+│   ├── covers.rs           # Deterministic SVG cover for books without one
+│   ├── temp_files.rs       # Temporary files that never outlive their purpose
+│   ├── time_util.rs        # Dates and sizes for display
+│   ├── test_support.rs     # TestApp: the whole app on a small throwaway library
 │   └── routes/
 │       ├── mod.rs          # Router assembly
 │       ├── pages.rs        # Askama SSR + HTMX handlers (library, facets, details, reader shell)
@@ -264,7 +243,7 @@ librarian/
 All settings are resolved in strict precedence order:
 1. **CLI flags** (`librarian --calibre-dir ... --port ...` and `./start.sh --calibre-dir ... --port ...`)
 2. **Environment variables** (`CALIBRE_DIR`, `DATA_DIR`, `PDF_CACHE_DIR`, `COVER_CACHE_DIR`, `STATE_DB_PATH`, `STATIC_DIR`, `PDFJS_DIR`, `BIND_HOST`, `PORT`, `LIBRARIAN_BIND_IP`, `LIBRARIAN_PORT`, `BASE_PATH`, `USE_TAILSCALE`, `TAILSCALE_PORT`, `DDJVU_BIN`, `MUTOOL_BIN`, `PS2PDF_BIN`, etc.)
-3. **`.env` file** (`--env-file` or `./.env`, loaded without clobbering existing environment variables)
+3. **`.env` file** (`--env-file` or `./.env`, loaded by `start.sh`, `stop.sh` and Docker Compose without clobbering existing environment variables; the binary itself does not read it)
 4. **Portable defaults** (`./calibre`, `./data`, `127.0.0.1:8085` on host / `0.0.0.0:8080` inside container)
 
 When `BASE_PATH` is set (e.g. `/books`), all application and static routes mount under `BASE_PATH` while `/healthz` remains available at both `/healthz` and `${BASE_PATH}/healthz` so container healthchecks work unchanged.
@@ -289,6 +268,8 @@ When `BASE_PATH` is set (e.g. `/books`), all application and static routes mount
 ---
 
 ## 8. Phased Implementation Roadmap
+
+Milestones 1–3 are done.
 
 1. **Milestone 1 — Core Catalog & Native PDF Reader**
    - Implement `calibre.rs` read-only `metadata.db` loader + `mtime` hot-reload + Unicode/Cyrillic search & filtering.

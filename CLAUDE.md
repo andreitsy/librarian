@@ -6,7 +6,7 @@ Librarian is a self-hosted web library and PDF reader for an existing Calibre li
 
 ## Project state
 
-Milestones 1–3 are implemented and verified end-to-end in Docker:
+Milestones 1–3 are implemented:
 - Read-only hot-reloading Calibre catalog (`src/calibre.rs`), Askama + HTMX library UI (`src/routes/pages.rs`, `templates/`), SVG cover fallback (`src/covers.rs`), Range-capable PDF streaming (`src/routes/files.rs`), and Mozilla PDF.js reader bridge (`static/js/reader.js`).
 - Writable SQLite state store (`src/state.rs`) for reading progress, bookmarks, favorites, and LRU PDF cache tracking.
 - Single-flight on-demand non-PDF → PDF converter (`src/converter.rs`) supporting `DJVU` (`ddjvu`), `EPUB`/`FB2` (`mutool`), and `PS` (`ps2pdf`).
@@ -24,7 +24,7 @@ cargo run -- --calibre-dir /path/to/calibre-library --host 127.0.0.1 --port 8085
 cargo test
 cargo test cli_overrides_env            # single test, by name substring
 cargo clippy --all-targets
-cargo fmt
+cargo fmt                               # also changes unrelated lines: not all code is formatted yet
 
 ./start.sh --no-tailscale               # build image, start container, wait for /healthz
 ./start.sh --no-tailscale --no-build    # reuse the existing image
@@ -34,10 +34,11 @@ cargo fmt
 - Per-request logs are hidden at the default level. Set `RUST_LOG=librarian=debug,tower_http=debug` to see them.
 - With the default `USE_TAILSCALE=auto`, both scripts may run `sudo tailscale serve`, which can block on a password prompt. Hence `--no-tailscale` above.
 - Use `start.sh` rather than bare `docker compose up`. It creates the data and cache directories as the current user; Docker would create missing bind-mount directories as root, and the unprivileged container user couldn't write to them.
+- Tests of pages and API calls use `TestApp` (`src/test_support.rs`): the whole router on a throwaway library with one PDF and one book to convert.
 
 ## Architecture
 
-### Architecture overview
+### Overview
 
 - **Catalog** (`src/calibre.rs`): `metadata.db` is loaded into an in-memory `Arc<RwLock<CatalogSnapshot>>` that reloads transparently when the file's `(mtime, size)` changes. While the file can't be read, the last known books stay available and `readable` is false. Search and facet filtering run in memory on the snapshot.
 - **App state** (`src/state.rs`): progress, bookmarks, favorites, and the converted PDF cache index live in Librarian's own SQLite database (`STATE_DB_PATH`, WAL mode).
@@ -77,4 +78,4 @@ In Docker, some variable names mean different things on each side. In `.env`, `C
 ### Contracts outside this code
 
 - External dashboards/monitors rely on the container name `librarian`, `/healthz`, and the `/api/status` JSON, especially `calibre_readable`. Treat these as a stable interface.
-- Keep duplicated values in sync: the `PDFJS_VERSION` default (Dockerfile, `docker-compose.yml`, `.env.example`) and the `load_env_defaults` function (`start.sh`, `stop.sh`).
+- Keep duplicated values in sync: the `PDFJS_VERSION` default (Dockerfile, `docker-compose.yml`, `.env.example`, `scripts/fetch-pdfjs.sh`) and the `load_env_defaults` function (`start.sh`, `stop.sh`).
