@@ -1,5 +1,4 @@
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -13,10 +12,9 @@ use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
 use tracing::{error, info};
 
-use crate::annotations::LastSave;
+use crate::annotations::{FileStamp, LastSave};
 use crate::calibre::Book;
 use crate::routes::AppState;
-use crate::temp_files::TempPath;
 
 /// Room for the changes on top of the book itself. A save that sends the whole file (after a
 /// conflict, or once a conversion was dropped from the cache) is the book plus its changes, so very
@@ -308,15 +306,30 @@ pub async fn version(State(state): State<Arc<AppState>>, Path(book_id): Path<i64
     }
 }
 
-/// Whether `book` has a native PDF in the library and `copy` starts with every byte of it.
-pub fn copy_starts_with_library_pdf(state: &AppState, book: &Book) -> Option<bool> {
+/// Whether the annotated copy starts with every byte of the book's PDF in the library. `None` if
+/// there is no copy or no such PDF.
+///
+/// This reads both files, so the answer is kept until one of them changes.
+pub async fn copy_starts_with_library_pdf(state: &Arc<AppState>, book: &Book) -> Option<bool> {
     let format = book.preferred_readable_format()?;
     if format.format != "PDF" {
         return None;
     }
     let target = book.resolve_format_path(&state.config.calibre_dir, format)?;
     let copy = state.annotations.copy_of(book)?;
-    starts_with_file(&copy.path, &target).ok()
+    let stamp = file_stamp(&target).ok()?;
+    let key = (book.id, book.uuid.clone());
+    if let Some(known) = state.annotations.known_comparison(&key, &copy.version, stamp) {
+        return Some(known);
+    }
+    let result = tokio::task::spawn_blocking(move || starts_with_file(&copy.path, &target))
+        .await
+        .ok()?
+        .ok()?;
+    state
+        .annotations
+        .remember_comparison(key, copy.version, stamp, result);
+    Some(result)
 }
 
 /// Whether `copy` begins with every byte of `original`, so that replacing the original loses nothing.
@@ -339,7 +352,7 @@ fn starts_with_file(copy: &std::path::Path, original: &std::path::Path) -> std::
     }
 }
 
-fn file_stamp(path: &std::path::Path) -> std::io::Result<(std::time::SystemTime, u64)> {
+fn file_stamp(path: &std::path::Path) -> std::io::Result<FileStamp> {
     let meta = std::fs::metadata(path)?;
     Ok((meta.modified()?, meta.len()))
 }
@@ -389,37 +402,8 @@ pub async fn write_back(
 
     let book_owned = book.clone();
     let state_owned = Arc::clone(&state);
-    let written = tokio::task::spawn_blocking(move || -> anyhow::Result<WriteBackStatus> {
-        let mut last_saves = state_owned.annotations.lock();
-        let Some(copy) = state_owned.annotations.copy_of(&book_owned) else {
-            return Ok(WriteBackStatus::NoCopy);
-        };
-        if query.v.as_deref() != Some(copy.version.as_str()) {
-            return Ok(WriteBackStatus::StaleVersion);
-        }
-        let outcome = replace_in_library(
-            &state_owned,
-            &book_owned,
-            &copy.path,
-            &target,
-            query.keep_previous,
-        )?;
-        match outcome {
-            WriteBackOutcome::Written { backup } => {
-                if let Err(err) = state_owned.annotations.remove(&book_owned) {
-                    error!(book_id, error = %format!("{err:#}"), "wrote back, but cannot remove the copy");
-                }
-                last_saves.remove(&(book_owned.id, book_owned.uuid.clone()));
-                info!(
-                    book_id,
-                    path = %target.display(),
-                    backup = backup.as_deref().unwrap_or("none"),
-                    "wrote annotations into the library"
-                );
-                Ok(WriteBackStatus::Written)
-            }
-            WriteBackOutcome::Changed => Ok(WriteBackStatus::Changed),
-        }
+    let written = tokio::task::spawn_blocking(move || {
+        replace_in_library(&state_owned, &book_owned, &query, &target)
     })
     .await;
 
@@ -459,50 +443,80 @@ enum WriteBackStatus {
     Changed,
 }
 
-enum WriteBackOutcome {
-    Written { backup: Option<String> },
-    Changed,
-}
-
-/// Replace `target` with `copy` through a temporary file next to it.
+/// Replace the book's PDF in the library, `target`, with the annotated copy.
+///
+/// Comparing and copying whole books takes a while, so that happens before taking the lock that
+/// every save needs. Under the lock, it only checks that both files are still the same ones.
 fn replace_in_library(
     state: &AppState,
     book: &Book,
-    copy: &std::path::Path,
+    query: &WriteBackQuery,
     target: &std::path::Path,
-    keep_previous: bool,
-) -> anyhow::Result<WriteBackOutcome> {
-    let before_stamp = file_stamp(target)?;
-    let lossless = starts_with_file(copy, target)?;
-    if !lossless && !keep_previous {
-        return Ok(WriteBackOutcome::Changed);
+) -> anyhow::Result<WriteBackStatus> {
+    let annotations = &state.annotations;
+    let find_copy = || match annotations.copy_of(book) {
+        None => Err(WriteBackStatus::NoCopy),
+        Some(copy) if query.v.as_deref() != Some(copy.version.as_str()) => {
+            Err(WriteBackStatus::StaleVersion)
+        }
+        Some(copy) => Ok(copy),
+    };
+    let copy = match find_copy() {
+        Ok(copy) => copy,
+        Err(status) => return Ok(status),
+    };
+    let stamp = file_stamp(target)?;
+    let lossless = starts_with_file(&copy.path, target)?;
+    if !lossless && !query.keep_previous {
+        return Ok(WriteBackStatus::Changed);
     }
 
+    // First the file in the library, so that no backup is made if it can't be written.
+    let new_file = annotations
+        .new_library_file(target)
+        .context("cannot write into the library folder")?;
+    std::fs::copy(&copy.path, new_file.path())
+        .context("cannot copy the annotated PDF into the library")?;
+    std::fs::File::open(new_file.path())?.sync_all()?;
     let backup = if lossless {
         None
     } else {
-        Some(
-            state
-                .annotations
-                .save_backup(book, target)
-                .context("cannot save a backup of the library's present PDF")?,
-        )
+        let backup = annotations.prepare_backup(target);
+        Some(backup.context("cannot save a backup of the library's present PDF")?)
     };
 
-    let dir: PathBuf = target.parent().context("the book has no folder")?.to_path_buf();
-    let temp = TempPath::new_in(&dir).context("cannot write into the library folder")?;
-    std::fs::copy(copy, &*temp).context("cannot copy the annotated PDF into the library")?;
-    std::fs::File::open(&*temp)?.sync_all()?;
-
-    // Check once more right before the swap: a sync client or another device may have replaced the
-    // library file while we were copying.
-    let after_stamp = file_stamp(target)?;
-    if after_stamp != before_stamp && !starts_with_file(copy, target)? {
-        return Ok(WriteBackOutcome::Changed);
+    let mut last_saves = annotations.lock();
+    if let Err(status) = find_copy() {
+        return Ok(status);
     }
-    std::fs::rename(&*temp, target).context("cannot replace the library's PDF")?;
-    std::fs::File::open(&dir)?.sync_all()?;
-    Ok(WriteBackOutcome::Written { backup })
+    // A sync client or another device may have replaced the library's file in the meantime.
+    if file_stamp(target)? != stamp {
+        return Ok(WriteBackStatus::Changed);
+    }
+    let backup = backup
+        .map(|file| annotations.keep_backup(book, file))
+        .transpose()
+        .context("cannot save a backup of the library's present PDF")?;
+    if let Err(err) = std::fs::rename(new_file.path(), target) {
+        if let Some(name) = &backup {
+            annotations.remove_backup(name);
+        }
+        return Err(err).context("cannot replace the library's PDF");
+    }
+    let dir = target.parent().context("the book has no folder")?;
+    std::fs::File::open(dir)?.sync_all()?;
+
+    if let Err(err) = annotations.remove(book) {
+        error!(book_id = book.id, error = %format!("{err:#}"), "wrote back, but cannot remove the copy");
+    }
+    last_saves.remove(&(book.id, book.uuid.clone()));
+    info!(
+        book_id = book.id,
+        path = %target.display(),
+        backup = backup.as_deref().unwrap_or("none"),
+        "wrote annotations into the library"
+    );
+    Ok(WriteBackStatus::Written)
 }
 
 fn current_version(state: &AppState, book: &Book) -> Json<serde_json::Value> {
@@ -999,6 +1013,42 @@ mod tests {
         let detail = app.get("/books/1").await.text();
         assert!(detail.contains("Previous Library PDFs"));
         assert!(detail.contains(&format!("/books/1/backups/{}", backups[0])));
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_back_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let app = TestApp::new(&[("ANNOTATION_WRITE_BACK", "true")]);
+        let mut reader = app.open(1).await;
+        reader.save(NOTE).await;
+        write_original(&app, b"%PDF-1.7 second edition");
+        let url = write_back_url(&app, 1).await.unwrap();
+        assert!(url.contains("keep_previous=true"));
+
+        let folder = app.dir.join("library/Jane Doe/Quantum Notes (1)");
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&folder, mode).unwrap();
+        };
+        allow(0o555);
+        let is_root = std::fs::write(folder.join("probe"), "").is_ok();
+        let res = app.htmx("POST", &url).await;
+        allow(0o755);
+        if is_root {
+            return; // may write everywhere
+        }
+        assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(names_in(&folder), ["notes.pdf"]);
+        for dir in ["data/library-backups", "data/pending-write-backs"] {
+            assert_eq!(names_in(&app.dir.join(dir)), [""; 0], "{dir}");
+        }
+
+        // It works once the folder can be written.
+        assert_eq!(app.htmx("POST", &url).await.status, StatusCode::OK);
+        assert_eq!(names_in(&folder), ["notes.pdf"]);
+        assert_eq!(names_in(&app.dir.join("data/library-backups")).len(), 1);
+        assert_eq!(names_in(&app.dir.join("data/pending-write-backs")), [""; 0]);
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 //! Temporary files that sit next to the place where the finished file goes, so that moving it there
 //! is a single step.
 
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -36,11 +37,15 @@ impl Drop for TempPath {
     }
 }
 
+pub fn is_temp_name(name: &OsStr) -> bool {
+    name.to_string_lossy().starts_with(PREFIX)
+}
+
 /// Remove what was left in `dir` when Librarian was stopped in the middle of something.
 pub fn remove_leftovers(dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(PREFIX) {
+            if is_temp_name(&entry.file_name()) {
                 remove(&entry.path());
             }
         }
