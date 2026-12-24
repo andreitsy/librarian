@@ -136,7 +136,7 @@ Everything refers to a book by its Calibre number (`book_id`), so each library n
 Highlights, text, drawings and images added in the reader are saved into a copy of the PDF, `/data/annotated/{id}.pdf`. The library and `pdf-cache/` stay as they are. While a copy exists, `/books/{id}/file.pdf` serves it.
 
 - **Saving** (`static/js/annotations.js`): PDF.js returns the file as it was opened, followed by a section with the changes. Only that section is uploaded, so annotating a 270 MB book sends a few kilobytes. This happens shortly after a change, on `Ctrl+S`, with the Save button, and when the tab is hidden. A drawing in progress waits until it is finished or saved explicitly.
-- **Versions**: An upload names the version of the PDF it is based on (modification time and size). If another tab or device has saved in the meantime, the server answers `409` and the reader asks which version to keep. The answer to a save can get lost, so uploads also carry a random name for the tab and a number: the tab that saved last may go on from there.
+- **Versions**: An upload names the version of the PDF it is based on (modification time and size). If another tab or device has saved in the meantime, or the book's own file was replaced, the server answers `409` and the reader asks which version to keep. If the book was only converted again, the reader uploads its whole PDF without asking. The answer to a save can get lost, so uploads also carry a random name for the tab and a number: the tab that saved last may go on from there.
 - **Several devices**: When the reader is shown again, gets the focus or is back online, it checks whether there is a newer version, and loads that if nothing is unsaved.
 - **Safety**: The new copy is written to a temporary file, checked, flushed to disk and renamed over the old one.
 - **Caching**: The reader opens `file.pdf?v={version}`, which browsers may keep for good. Without the right `v`, they have to ask every time.
@@ -210,7 +210,7 @@ Requests that would change something are refused if they come from another websi
 | `POST /api/books/{id}/favorite` | Toggle favorite status (returns updated HTMX star button) |
 | `PUT /api/books/{id}/annotated.pdf` | Save annotations: keep the first `offset` bytes of version `base` and append the body. `tab` and `number` tell whose save it is. Answers with the new version, or `409` and the current one |
 | `DELETE /api/books/{id}/annotated.pdf` | Discard the annotated copy |
-| `GET /api/books/{id}/pdf-version` | Version of the PDF that `/books/{id}/file.pdf` serves now |
+| `GET /api/books/{id}/pdf-version` | The PDF that `/books/{id}/file.pdf` serves now: its `version`, whether it is `annotated`, and the `source` it was made from (format, modification time and size of the book's own file) |
 | `GET /healthz` | Lightweight `200 OK` (`ok`) for Docker `HEALTHCHECK` and `start.sh` readiness loop |
 | `GET /api/status` | Detailed JSON telemetry (`status`, `books_total`, `formats`, `in_progress_count`, `cached_pdfs`, `cache_bytes`, `calibre_readable`, `catalog_loaded_at`) |
 

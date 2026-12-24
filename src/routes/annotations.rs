@@ -25,7 +25,7 @@ pub struct SaveQuery {
     /// How much of that version to keep in front of the request body.
     #[serde(default)]
     offset: u64,
-    /// Which version of the book's own file the reader has opened.
+    /// Which version of the book's own file the PDF in the reader was made from.
     #[serde(default)]
     source: String,
     /// A random name for the browser tab that sends this, and how many saves it has sent.
@@ -139,11 +139,20 @@ async fn save_copy(
 
     // Check again, now that the upload has arrived: another tab may have saved in the meantime.
     let mut last_saves = state.annotations.lock();
-    current(last_saves.get(&book.id))?;
-    if received == 0 && is_original(state, book, query.offset) {
+    let base = current(last_saves.get(&book.id))?;
+    let source = match base {
+        Some(base) if query.offset > 0 => base.source,
+        _ => query.source.clone(),
+    };
+    // Whether nothing is left of the annotations
+    let is_original = received == 0
+        && state
+            .original_pdf(book)
+            .is_some_and(|pdf| pdf.size == query.offset && pdf.source == source);
+    if is_original {
         state.annotations.remove(book)?;
     } else {
-        state.annotations.replace(book, temp, &query.source)?;
+        state.annotations.replace(book, temp, &source)?;
     }
     if let (Some(tab), Some(pdf)) = (query.tab.clone(), state.readable_pdf(book)) {
         let (number, version) = (query.number, pdf.version);
@@ -155,14 +164,6 @@ async fn save_copy(
         last_saves.insert(book.id, save);
     }
     Ok(())
-}
-
-/// Whether the first `len` bytes of the book's PDF are the whole original, so that nothing is left of
-/// its annotations.
-fn is_original(state: &AppState, book: &Book, len: u64) -> bool {
-    let original = state.converter.ready_pdf_path(book);
-    let size = original.and_then(|path| std::fs::metadata(path).ok());
-    size.is_some_and(|meta| meta.len() == len) && !state.annotations.original_changed(book)
 }
 
 fn is_complete_pdf(file: &mut std::fs::File) -> std::io::Result<bool> {
@@ -191,7 +192,7 @@ pub async fn discard(State(state): State<Arc<AppState>>, Path(book_id): Path<i64
     }
 }
 
-/// Tell the reader which version of the PDF is current, so it notices changes made elsewhere.
+/// Tell the reader which PDF of the book is the current one, so it notices changes made elsewhere.
 pub async fn version(State(state): State<Arc<AppState>>, Path(book_id): Path<i64>) -> Response {
     let snap = state.catalog.snapshot();
     match snap.get_book(book_id) {
@@ -201,11 +202,19 @@ pub async fn version(State(state): State<Arc<AppState>>, Path(book_id): Path<i64
 }
 
 fn current_version(state: &AppState, book: &Book) -> Json<serde_json::Value> {
-    let pdf = state.readable_pdf(book);
-    Json(serde_json::json!({
-        "version": pdf.as_ref().map_or("", |pdf| &pdf.version),
-        "annotated": pdf.is_some_and(|pdf| pdf.annotated),
-    }))
+    Json(match state.readable_pdf(book) {
+        Some(pdf) => serde_json::json!({
+            "version": pdf.version,
+            "annotated": pdf.annotated,
+            "source": pdf.source,
+        }),
+        // It has to be converted again.
+        None => serde_json::json!({
+            "version": "",
+            "annotated": false,
+            "source": state.annotations.source_of(book),
+        }),
+    })
 }
 
 #[cfg(test)]
@@ -217,51 +226,39 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use http_body_util::{BodyExt, Full};
 
-    use crate::test_support::{names_in, TestApp, TestResponse, SAMPLE_PDF};
+    use crate::test_support::{names_in, TestApp, SAMPLE_PDF};
 
     const NOTE: &[u8] = b"9 0 obj\n<< /Type /Annot >>\nendobj\n%%EOF\n";
-    const SAMPLE_LEN: usize = SAMPLE_PDF.len();
+    const LATE: &[u8] = b"%%EOF late";
 
-    fn attribute(html: &str, name: &str) -> String {
-        let (_, value) = html.split_once(&format!("{name}=\"")).unwrap();
-        value.split_once('"').unwrap().0.to_owned()
+    async fn pdf(app: &TestApp, book: i64) -> Vec<u8> {
+        app.get(&format!("/books/{book}/file.pdf")).await.body
     }
 
-    async fn version_in_reader(app: &TestApp, book: i64) -> String {
-        let page = app.get(&format!("/read/{book}")).await.text();
-        attribute(&page, "data-pdf-version")
+    /// Whether the book's page says that its own file is another one now.
+    async fn says_replaced(app: &TestApp, book: i64) -> bool {
+        let page = app.get(&format!("/books/{book}")).await.text();
+        assert!(page.contains("Discard Annotations"));
+        page.contains("has been replaced")
     }
 
-    /// Save like the reader does, and return the answer.
-    async fn save(
-        app: &TestApp,
-        book: i64,
-        base: &str,
-        offset: usize,
-        body: &[u8],
-    ) -> TestResponse {
-        let page = app.get(&format!("/read/{book}")).await.text();
-        let source = attribute(&page, "data-pdf-source");
-        let url =
-            format!("/api/books/{book}/annotated.pdf?base={base}&offset={offset}&source={source}");
-        app.send(Request::put(url).body(Body::from(body.to_vec())).unwrap())
-            .await
+    fn write_original(app: &TestApp, content: &[u8]) {
+        let path = "library/Jane Doe/Quantum Notes (1)/notes.pdf";
+        std::fs::write(app.dir.join(path), content).unwrap();
     }
 
     #[tokio::test]
     async fn annotations_go_into_a_copy_and_can_be_discarded() {
         let app = TestApp::new(&[]);
-        let version = version_in_reader(&app, 1).await;
-        let saved = save(&app, 1, &version, SAMPLE_LEN, b"%%EOF first").await;
+        let mut reader = app.open(1).await;
+        let saved = reader.save(b"%%EOF first").await;
         assert_eq!(saved.status, StatusCode::OK);
         assert_eq!(saved.json()["annotated"], true);
 
         // The next save replaces what the first one added.
-        let version = saved.json()["version"].as_str().unwrap().to_owned();
-        let saved = save(&app, 1, &version, SAMPLE_LEN, NOTE).await;
-        assert_eq!(saved.status, StatusCode::OK);
+        assert_eq!(reader.save(NOTE).await.status, StatusCode::OK);
         let annotated = [SAMPLE_PDF, NOTE].concat();
-        assert_eq!(app.get("/books/1/file.pdf").await.body, annotated);
+        assert_eq!(pdf(&app, 1).await, annotated);
 
         let original = app.get("/books/1/download/PDF").await;
         assert_eq!(original.body, SAMPLE_PDF, "the library is unchanged");
@@ -272,55 +269,55 @@ mod tests {
             .unwrap()
             .starts_with("attachment; filename=\"Quantum Notes _annotated_.pdf\""));
 
-        let book = app.get("/books/1").await.text();
-        assert!(book.contains("Discard Annotations"));
-        assert!(!book.contains("has been replaced"));
+        assert!(!says_replaced(&app, 1).await);
         let discarded = app.htmx("DELETE", "/api/books/1/annotated.pdf").await;
         assert_eq!(discarded.status, StatusCode::OK);
-        assert_eq!(app.get("/books/1/file.pdf").await.body, SAMPLE_PDF);
+        assert_eq!(pdf(&app, 1).await, SAMPLE_PDF);
         assert!(!app.get("/books/1").await.text().contains("Annotations"));
     }
 
     #[tokio::test]
     async fn a_save_does_not_undo_one_from_another_tab() {
         let app = TestApp::new(&[]);
-        let opened = version_in_reader(&app, 1).await;
-        let first = save(&app, 1, &opened, SAMPLE_LEN, NOTE).await;
+        let mut first = app.open(1).await;
+        let mut second = app.open(1).await;
+        let saved = first.save(NOTE).await;
 
-        let late = save(&app, 1, &opened, SAMPLE_LEN, b"%%EOF late").await;
+        let late = second.save(LATE).await;
         assert_eq!(late.status, StatusCode::CONFLICT);
-        assert_eq!(late.json(), first.json(), "names the version to look at");
-        let kept = app.get("/books/1/file.pdf").await.body;
-        assert_eq!(kept, [SAMPLE_PDF, NOTE].concat());
+        assert_eq!(late.json(), saved.json(), "names the version to look at");
+        assert_eq!(pdf(&app, 1).await, [SAMPLE_PDF, NOTE].concat());
 
         // The reader may still replace it, with a whole file, once the user has decided to.
-        let current = late.json()["version"].as_str().unwrap().to_owned();
-        let mine = [SAMPLE_PDF, b"%%EOF late"].concat();
-        let replaced = save(&app, 1, &current, 0, &mine).await;
-        assert_eq!(replaced.status, StatusCode::OK);
-        assert_eq!(app.get("/books/1/file.pdf").await.body, mine);
+        second.version = first.version;
+        assert_eq!(second.save_all(LATE).await.status, StatusCode::OK);
+        assert_eq!(pdf(&app, 1).await, [SAMPLE_PDF, LATE].concat());
     }
 
     #[tokio::test]
     async fn a_tab_can_go_on_when_the_answer_to_its_save_was_lost() {
         let app = TestApp::new(&[]);
-        let opened = version_in_reader(&app, 1).await;
-        let save = async |tab: &str, number: u32, body: &[u8]| {
-            let base = format!("{opened}&tab={tab}&number={number}");
-            save(&app, 1, &base, SAMPLE_LEN, body).await.status
-        };
-        assert_eq!(save("a", 1, b"%%EOF first").await, StatusCode::OK);
-        assert_eq!(save("b", 1, b"%%EOF other").await, StatusCode::CONFLICT);
-        assert_eq!(save("a", 3, b"%%EOF third").await, StatusCode::OK);
-        // This one was on its way for longer than the one after it.
-        assert_eq!(save("a", 2, b"%%EOF second").await, StatusCode::CONFLICT);
-        let kept = app.get("/books/1/file.pdf").await.body;
-        assert_eq!(kept, [SAMPLE_PDF, b"%%EOF third"].concat());
+        let mut tab = app.open(1).await;
+        let mut other = app.open(1).await;
+        let opened = tab.version.clone();
+        assert_eq!(tab.save(b"%%EOF first").await.status, StatusCode::OK);
+        tab.version = opened.clone();
+        assert_eq!(other.save(LATE).await.status, StatusCode::CONFLICT);
+        assert_eq!(tab.save(b"%%EOF second").await.status, StatusCode::OK);
 
-        // Once someone else has changed the book, it counts as outdated.
+        // A save that was on its way for longer than the one after it.
+        tab.version = opened;
+        tab.saves_sent = 0;
+        let late = tab.save(b"%%EOF first").await;
+        assert_eq!(late.status, StatusCode::CONFLICT);
+        assert_eq!(pdf(&app, 1).await, [SAMPLE_PDF, b"%%EOF second"].concat());
+
+        // Once someone else has changed the book, this tab is outdated like any other.
+        tab.saves_sent = 2;
         app.htmx("DELETE", "/api/books/1/annotated.pdf").await;
-        assert_eq!(save("b", 2, b"%%EOF other").await, StatusCode::OK);
-        assert_eq!(save("a", 4, b"%%EOF fourth").await, StatusCode::CONFLICT);
+        assert_eq!(other.save(LATE).await.status, StatusCode::OK);
+        let outdated = tab.save(b"%%EOF third").await;
+        assert_eq!(outdated.status, StatusCode::CONFLICT);
     }
 
     #[tokio::test]
@@ -341,28 +338,24 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_kept_once_every_annotation_is_removed() {
         let app = TestApp::new(&[]);
-        let opened = version_in_reader(&app, 1).await;
-        let saved = save(&app, 1, &opened, SAMPLE_LEN, NOTE).await.json();
-        let version = saved["version"].as_str().unwrap();
-        let undone = save(&app, 1, version, SAMPLE_LEN, b"").await.json();
-        assert_eq!(undone["annotated"], false);
-        assert_eq!(undone["version"], opened.as_str());
+        let mut reader = app.open(1).await;
+        let opened = reader.version.clone();
+        reader.save(NOTE).await;
+        assert_eq!(reader.save(b"").await.json()["annotated"], false);
+        assert_eq!(reader.version, opened);
         assert_eq!(names_in(&app.dir.join("data/annotated")), [""; 0]);
     }
 
     #[tokio::test]
     async fn an_unusable_upload_changes_nothing() {
         let app = TestApp::new(&[]);
-        let version = version_in_reader(&app, 1).await;
-        for (offset, body) in [
-            (SAMPLE_LEN, vec![b' '; 2000]),
-            (SAMPLE_LEN + 1, NOTE.to_vec()),
-            (0, NOTE.to_vec()),
-        ] {
-            let res = save(&app, 1, &version, offset, &body).await;
+        let mut reader = app.open(1).await;
+        let len = SAMPLE_PDF.len();
+        for (offset, body) in [(len, &[b' '; 2000][..]), (len + 1, NOTE), (0, NOTE)] {
+            let res = reader.send(offset, body).await;
             assert_eq!(res.status, StatusCode::BAD_REQUEST, "offset {offset}");
         }
-        assert_eq!(app.get("/books/1/file.pdf").await.body, SAMPLE_PDF);
+        assert_eq!(pdf(&app, 1).await, SAMPLE_PDF);
         assert_eq!(names_in(&app.dir.join("data/annotated")), [""; 0]);
     }
 
@@ -371,59 +364,89 @@ mod tests {
         let app = TestApp::new(&[]);
         app.get("/read/2").await;
         app.wait_until_converted(2).await;
-        let page = app.get("/read/2").await.text();
-        let source = attribute(&page, "data-pdf-source");
+        let mut reader = app.open(2).await;
 
         // The conversion is dropped from the cache while the book is open.
         std::fs::remove_file(app.dir.join("data/pdf-cache/2.pdf")).unwrap();
-        let mine = [SAMPLE_PDF, NOTE].concat();
-        let url = format!("/api/books/2/annotated.pdf?base=&source={source}");
-        let req = Request::put(url).body(Body::from(mine.clone())).unwrap();
-        assert_eq!(app.send(req).await.status, StatusCode::OK);
+        let refused = reader.save(NOTE).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert_eq!(refused.json()["version"], "");
+        assert_eq!(refused.json()["source"], reader.source, "the same book");
+        reader.version = String::new();
+        assert_eq!(reader.save_all(NOTE).await.status, StatusCode::OK);
 
         assert!(app.get("/read/2").await.text().contains("pdfjs-frame"));
-        assert_eq!(app.get("/books/2/file.pdf").await.body, mine);
-        let book = app.get("/books/2").await.text();
-        assert!(!book.contains("has been replaced"));
+        assert_eq!(pdf(&app, 2).await, [SAMPLE_PDF, NOTE].concat());
+        assert!(!says_replaced(&app, 2).await);
     }
 
     #[tokio::test]
     async fn tells_when_the_original_was_replaced() {
         let app = TestApp::new(&[]);
-        let version = version_in_reader(&app, 1).await;
-        save(&app, 1, &version, SAMPLE_LEN, NOTE).await;
-        let original = "library/Jane Doe/Quantum Notes (1)/notes.pdf";
-        std::fs::write(app.dir.join(original), b"%PDF-1.7 second edition").unwrap();
+        let mut reader = app.open(1).await;
+        reader.save(NOTE).await;
+        write_original(&app, b"%PDF-1.7 second edition");
+        assert!(says_replaced(&app, 1).await);
+        assert_eq!(pdf(&app, 1).await, [SAMPLE_PDF, NOTE].concat());
 
-        assert!(app
-            .get("/books/1")
-            .await
-            .text()
-            .contains("has been replaced"));
-        let copy = app.get("/books/1/file.pdf").await.body;
-        assert_eq!(copy, [SAMPLE_PDF, NOTE].concat());
+        // It stays that way when someone goes on annotating.
+        let mut other = app.open(1).await;
+        assert_eq!(other.source, reader.source, "made from the first edition");
+        other.save(LATE).await;
+        assert!(says_replaced(&app, 1).await);
+        assert_eq!(pdf(&app, 1).await, [SAMPLE_PDF, NOTE, LATE].concat());
+    }
+
+    #[tokio::test]
+    async fn a_new_edition_is_not_hidden_without_a_word() {
+        let app = TestApp::new(&[]);
+        let mut reader = app.open(1).await;
+        write_original(&app, b"%PDF-1.7 second edition\n%%EOF\n");
+        let mut other = app.open(1).await;
+
+        // The source is not the one that this reader knows, so it asks the user.
+        let refused = reader.save(NOTE).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert_eq!(refused.json()["source"], other.source);
+        assert_ne!(other.source, reader.source);
+
+        // The first edition with annotations takes the place of the second one with others.
+        other.save(LATE).await;
+        assert!(!says_replaced(&app, 1).await);
+        reader.version = other.version;
+        assert_eq!(reader.save_all(NOTE).await.status, StatusCode::OK);
+        assert_eq!(pdf(&app, 1).await, [SAMPLE_PDF, NOTE].concat());
+        assert!(says_replaced(&app, 1).await);
+    }
+
+    #[tokio::test]
+    async fn a_missing_original_was_not_replaced() {
+        let app = TestApp::new(&[]);
+        let mut reader = app.open(1).await;
+        let library = app.dir.join("library");
+        std::fs::rename(library.join("Jane Doe"), library.join("Doe")).unwrap();
+        let refused = reader.save(NOTE).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(refused.json()["source"].is_null());
+        reader.version = String::new();
+        assert_eq!(reader.save_all(NOTE).await.status, StatusCode::OK);
+        assert!(!says_replaced(&app, 1).await);
     }
 
     #[tokio::test]
     async fn browsers_never_show_an_outdated_pdf() {
         let app = TestApp::new(&[]);
-        let version = version_in_reader(&app, 1).await;
-        let cached = |uri: String| {
-            let app = &app;
-            async move {
-                let res = app.get(&uri).await;
-                res.header("cache-control").unwrap().to_owned()
-            }
+        let mut reader = app.open(1).await;
+        let cached = async |uri: &str| {
+            let res = app.get(uri).await;
+            res.header("cache-control").unwrap().to_owned()
         };
-        let versioned = format!("/books/1/file.pdf?v={version}");
-        assert!(cached(versioned.clone()).await.contains("immutable"));
-        assert_eq!(
-            cached("/books/1/file.pdf".into()).await,
-            "private, no-cache"
-        );
-        assert_eq!(cached("/read/1".into()).await, "no-store");
+        let versioned = format!("/books/1/file.pdf?v={}", reader.version);
+        assert!(cached(&versioned).await.contains("immutable"));
+        assert_eq!(cached("/books/1/file.pdf").await, "private, no-cache");
+        assert_eq!(cached("/read/1").await, "no-store");
 
-        save(&app, 1, &version, SAMPLE_LEN, NOTE).await;
-        assert_eq!(cached(versioned).await, "private, no-cache");
+        reader.save(NOTE).await;
+        assert_eq!(cached(&versioned).await, "private, no-cache");
     }
 }

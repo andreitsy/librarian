@@ -24,10 +24,12 @@ pub struct ReadablePdf {
     pub size: u64,
     pub modified: SystemTime,
     pub annotated: bool,
+    /// Which version of the book's own file it was made from.
+    pub source: String,
 }
 
 impl ReadablePdf {
-    fn at(path: PathBuf, annotated: bool) -> Option<Self> {
+    fn at(path: PathBuf, annotated: bool, source: String) -> Option<Self> {
         let meta = std::fs::metadata(&path).ok()?;
         let modified = meta.modified().ok()?;
         let nanos = modified.duration_since(UNIX_EPOCH).ok()?.as_nanos();
@@ -37,6 +39,7 @@ impl ReadablePdf {
             size: meta.len(),
             modified,
             annotated,
+            source,
         })
     }
 }
@@ -47,7 +50,13 @@ impl AppState {
     pub fn readable_pdf(&self, book: &Book) -> Option<ReadablePdf> {
         self.annotations
             .copy_of(book)
-            .or_else(|| ReadablePdf::at(self.converter.ready_pdf_path(book)?, false))
+            .or_else(|| self.original_pdf(book))
+    }
+
+    /// The book itself or its conversion, without the annotations made in Librarian.
+    pub fn original_pdf(&self, book: &Book) -> Option<ReadablePdf> {
+        let source = self.annotations.source_of(book)?;
+        ReadablePdf::at(self.converter.ready_pdf_path(book)?, false, source)
     }
 }
 
@@ -80,17 +89,13 @@ impl AnnotatedPdfs {
     }
 
     pub fn copy_of(&self, book: &Book) -> Option<ReadablePdf> {
-        let copy = ReadablePdf::at(self.path(book.id), true)?;
-        let record = self.record_of(book.id);
-        // Another library in the same DATA_DIR can have a different book with this number.
-        let same_book = record.is_none_or(|r| r.book_uuid == book.uuid);
-        same_book.then_some(copy)
-    }
-
-    /// Whether the book's own file has changed since its annotated copy was made.
-    pub fn original_changed(&self, book: &Book) -> bool {
-        self.record_of(book.id)
-            .is_some_and(|r| Some(r.source) != self.source_of(book))
+        let source = match self.record_of(book.id) {
+            // Another library in the same DATA_DIR can have a different book with this number.
+            Some(record) if record.book_uuid != book.uuid => return None,
+            Some(record) => record.source,
+            None => self.source_of(book).unwrap_or_default(),
+        };
+        ReadablePdf::at(self.path(book.id), true, source)
     }
 
     /// Identifies the present version of the book's own file.
@@ -110,8 +115,7 @@ impl AnnotatedPdfs {
         TempPath::new_in(&self.dir)
     }
 
-    /// Make a finished file the annotated copy of a book. `source` is what `source_of` returned when
-    /// the reader opened the book.
+    /// Make a finished file the annotated copy of a book. `source` says what it was made from.
     pub fn replace(&self, book: &Book, file: TempPath, source: &str) -> Result<()> {
         let path = self.path(book.id);
         let mut record = self.record_of(book.id);
@@ -123,8 +127,7 @@ impl AnnotatedPdfs {
         std::fs::rename(&*file, &path)?;
         std::fs::File::open(&self.dir)?.sync_all()?;
 
-        // Later saves build on the same original, so they keep the record.
-        if record.is_none() {
+        if record.is_none_or(|r| r.source != source) {
             self.state.set_annotated_pdf(
                 book.id,
                 &AnnotatedPdf {

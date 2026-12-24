@@ -221,6 +221,26 @@ impl TestApp {
         self.send(req).await
     }
 
+    /// Open a book in the reader.
+    pub async fn open(&self, book_id: i64) -> Reader<'_> {
+        let page = self.get(&format!("/read/{book_id}")).await.text();
+        let attribute = |name: &str| {
+            let (_, value) = page.split_once(&format!("{name}=\"")).unwrap();
+            value.split_once('"').unwrap().0.to_owned()
+        };
+        let pdf = self.get(&format!("/books/{book_id}/file.pdf")).await;
+        static NEXT_TAB: AtomicU32 = AtomicU32::new(0);
+        Reader {
+            app: self,
+            book_id,
+            tab: NEXT_TAB.fetch_add(1, Ordering::Relaxed),
+            saves_sent: 0,
+            version: attribute("data-pdf-version"),
+            source: attribute("data-pdf-source"),
+            pdf: pdf.body,
+        }
+    }
+
     /// Poll the status endpoint like the conversion page does, until it asks for a reload.
     pub async fn wait_until_converted(&self, book_id: i64) {
         for _ in 0..200 {
@@ -231,5 +251,43 @@ impl TestApp {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("book {book_id} was not converted");
+    }
+}
+
+/// A book that is open in the reader. It keeps what it knew when it was opened, like
+/// `annotations.js` does.
+pub struct Reader<'a> {
+    app: &'a TestApp,
+    book_id: i64,
+    tab: u32,
+    pub saves_sent: u32,
+    pub version: String,
+    pub source: String,
+    pub pdf: Vec<u8>,
+}
+
+impl Reader<'_> {
+    /// Save what PDF.js has added to the end of the PDF.
+    pub async fn save(&mut self, added: &[u8]) -> TestResponse {
+        self.send(self.pdf.len(), added).await
+    }
+
+    /// Save the whole PDF.
+    pub async fn save_all(&mut self, added: &[u8]) -> TestResponse {
+        self.send(0, &[&self.pdf, added].concat()).await
+    }
+
+    pub async fn send(&mut self, offset: usize, body: &[u8]) -> TestResponse {
+        self.saves_sent += 1;
+        let uri = format!(
+            "/api/books/{}/annotated.pdf?base={}&offset={offset}&source={}&tab={}&number={}",
+            self.book_id, self.version, self.source, self.tab, self.saves_sent
+        );
+        let req = Request::put(uri).body(Body::from(body.to_vec())).unwrap();
+        let res = self.app.send(req).await;
+        if res.status == StatusCode::OK {
+            self.version = res.json()["version"].as_str().unwrap().to_owned();
+        }
+        res
     }
 }

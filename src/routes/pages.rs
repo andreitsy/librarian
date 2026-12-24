@@ -534,10 +534,11 @@ pub async fn book_detail(
         .map(ToOwned::to_owned)
         .collect();
 
+    let source = state.annotations.source_of(book);
     let annotated = state.annotations.copy_of(book).map(|copy| AnnotatedView {
         saved_at: format_rfc3339(copy.modified),
         size: format_bytes(copy.size),
-        original_changed: state.annotations.original_changed(book),
+        original_changed: source.is_some_and(|source| source != copy.source),
     });
 
     render_template(BookDetailTemplate {
@@ -707,7 +708,7 @@ pub async fn reader(
             initial_zoom,
             raw_pdf_url,
             pdf_version: pdf.version,
-            pdf_source: state.annotations.source_of(book).unwrap_or_default(),
+            pdf_source: pdf.source,
             annotated: pdf.annotated,
             pdfjs_iframe_url,
             pdfjs_available,

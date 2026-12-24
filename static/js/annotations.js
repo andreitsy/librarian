@@ -134,11 +134,12 @@
 
         if (response.status === 409) {
             const current = await response.json();
-            if (annotated || current.annotated) {
+            const replaced = current.source && current.source !== shell.dataset.pdfSource;
+            if (annotated || current.annotated || replaced) {
                 otherVersion = current.version;
                 return;
             }
-            // Nobody's work is at stake: the book was only converted again, or its file replaced.
+            // Nobody's work is at stake: the book was only moved or converted again.
             version = current.version;
             needsWholeFile = true;
             await upload();
