@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+use crate::calibre::CatalogSnapshot;
 use crate::time_util::now_rfc3339;
 
 const CURRENT_SCHEMA_VERSION: i64 = 2;
@@ -746,22 +747,31 @@ impl StateStore {
         Ok(())
     }
 
-    pub fn stats(&self) -> Result<(usize, usize, CacheStats)> {
+    /// Books in progress, favorites and the PDF cache. Only counts books that are in the library:
+    /// an ID can also have entries from books that had it before.
+    pub fn stats(&self, books: &CatalogSnapshot) -> Result<(usize, usize, CacheStats)> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
-        let in_progress: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM reading_progress WHERE is_finished = 0",
-            [],
-            |r| r.get(0),
-        )?;
-        let favorites: i64 = conn.query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get(0))?;
+        let count = |sql: &str| -> Result<usize> {
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = stmt.query([])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                let (id, uuid): (i64, String) = (row.get(0)?, row.get(1)?);
+                count += usize::from(books.get_book(id).is_some_and(|book| book.uuid == uuid));
+            }
+            Ok(count)
+        };
+        let in_progress =
+            count("SELECT book_id, book_uuid FROM reading_progress WHERE is_finished = 0")?;
+        let favorites = count("SELECT book_id, book_uuid FROM favorites")?;
         let (cached_pdfs, cache_bytes): (i64, i64) = conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(pdf_size), 0) FROM pdf_cache",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok((
-            in_progress.max(0) as usize,
-            favorites.max(0) as usize,
+            in_progress,
+            favorites,
             CacheStats {
                 cached_pdfs: cached_pdfs.max(0) as usize,
                 cache_bytes: cache_bytes.max(0) as u64,

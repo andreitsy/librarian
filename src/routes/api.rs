@@ -56,7 +56,7 @@ pub async fn healthz() -> &'static str {
 pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
     let snap = state.catalog.snapshot();
     let (in_progress_count, favorites_count, cache_stats) =
-        state.state.stats().unwrap_or_default();
+        state.state.stats(&snap).unwrap_or_default();
     let pdfjs_available = state.config.pdfjs_dir.join("web/viewer.html").is_file();
     let active_conversions = state.converter.active_count();
 
@@ -306,6 +306,11 @@ mod tests {
         .await;
         app.htmx("POST", "/api/books/1/favorite").await;
 
+        let counts = async || {
+            let status = app.get("/api/status").await.json();
+            (status["in_progress_count"].clone(), status["favorites_count"].clone())
+        };
+        assert_eq!(counts().await, (1.into(), 1.into()));
         assert!(app.get("/").await.text().contains("Continue Reading"));
         assert!(app.get("/books/1").await.text().contains("Important"));
         assert!(app.get("/books/1").await.text().contains("Page 5"));
@@ -318,6 +323,7 @@ mod tests {
         app.state.catalog.reload();
 
         assert!(!app.get("/").await.text().contains("Continue Reading"));
+        assert_eq!(counts().await, (0.into(), 0.into()));
         assert_eq!(app.get("/api/books/1/progress").await.status, StatusCode::NOT_FOUND);
         assert_eq!(app.get("/api/books/1/bookmarks").await.json().as_array().unwrap().len(), 0);
         let detail = app.get("/books/1").await.text();
