@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 
@@ -424,8 +424,12 @@ fn render_library(state: &AppState, query: BooksQuery, headers: HeaderMap) -> Re
 
     let grid = build_grid(state, &query, &snap.books, &progress_map, &favorites);
 
-    if headers.contains_key("hx-request") {
-        return render_template(BookGridPartialTemplate { grid });
+    // The same address serves the page and, to HTMX, just the grid. When the Back button reaches a
+    // page that HTMX no longer has in its own history cache, it asks for the page again.
+    let restoring = headers.contains_key("hx-history-restore-request");
+    let vary = [(header::VARY, "hx-request, hx-history-restore-request")];
+    if headers.contains_key("hx-request") && !restoring {
+        return (vary, render_template(BookGridPartialTemplate { grid })).into_response();
     }
 
     let continue_reading: Vec<BookCardView> = if !query.has_filters() && query.page <= 1 {
@@ -454,7 +458,7 @@ fn render_library(state: &AppState, query: BooksQuery, headers: HeaderMap) -> Re
     format_pills.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
 
     let has_filters = query.has_filters();
-    render_template(HomeTemplate {
+    let page = render_template(HomeTemplate {
         base_path: state.config.base_path.clone(),
         active_nav: "library",
         calibre_readable: snap.readable,
@@ -478,7 +482,8 @@ fn render_library(state: &AppState, query: BooksQuery, headers: HeaderMap) -> Re
         },
         has_filters,
         grid,
-    })
+    });
+    (vary, page).into_response()
 }
 
 pub async fn book_detail(
@@ -783,6 +788,9 @@ pub async fn conversion_status(
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+
     use crate::test_support::TestApp;
 
     #[tokio::test]
@@ -804,6 +812,23 @@ mod tests {
                 "saved zoom {saved} should open with {in_url}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn back_button_gets_a_whole_page() {
+        let app = TestApp::new(&[]);
+        let grid = app.htmx("GET", "/books?page=1").await;
+        assert!(!grid.text().contains("<header"));
+        // Without this, the browser may show a cached grid as if it were the page.
+        let mut vary = grid.headers.get_all("vary").iter();
+        assert!(vary.any(|v| v == "hx-request, hx-history-restore-request"));
+
+        // HTMX sends this when the page is no longer in its own history cache.
+        let restore = Request::get("/books?page=1")
+            .header("hx-request", "true")
+            .header("hx-history-restore-request", "true");
+        let page = app.send(restore.body(Body::empty()).unwrap()).await;
+        assert!(page.text().contains("<header"));
     }
 
     #[tokio::test]
