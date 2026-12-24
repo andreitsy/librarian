@@ -259,13 +259,30 @@ struct InnerCatalog {
     snapshot: Arc<CatalogSnapshot>,
     /// The last successfully loaded Calibre-only books (preserved if Calibre temporarily disappears).
     calibre_books: Vec<Book>,
+    calibre_readable: bool,
+    /// The last known content of `state.db`, kept while that can't be read.
+    local_books: Vec<Book>,
+    overrides: Vec<Override>,
     /// The version of `metadata.db` that `calibre_books` was read from, or `None` while unreadable.
     last_stamp: Option<FileStamp>,
     /// Last observed `catalog_revision` in `state.db` (tracks local book and override mutations).
     last_state_rev: Option<i64>,
     /// Why the file can't be read. Kept so that a lasting problem is logged only once.
     last_error: Option<String>,
+    /// The same for `state.db`.
+    last_state_error: Option<String>,
     last_checked: Instant,
+}
+
+impl InnerCatalog {
+    fn rebuild(&mut self) {
+        self.snapshot = Arc::new(build_snapshot(
+            self.calibre_readable,
+            &self.calibre_books,
+            &self.local_books,
+            &self.overrides,
+        ));
+    }
 }
 
 #[derive(Clone)]
@@ -292,9 +309,13 @@ impl CatalogStore {
             inner: Arc::new(RwLock::new(InnerCatalog {
                 snapshot: Arc::new(CatalogSnapshot::empty()),
                 calibre_books: Vec::new(),
+                calibre_readable: false,
+                local_books: Vec::new(),
+                overrides: Vec::new(),
                 last_stamp: None,
                 last_state_rev: None,
                 last_error: None,
+                last_state_error: None,
                 last_checked: Instant::now(),
             })),
         };
@@ -320,18 +341,12 @@ impl CatalogStore {
     /// available, with `readable = false`, and every check tries again.
     fn refresh(&self) -> Arc<CatalogSnapshot> {
         let stamp = read_file_stamp(&self.metadata_db);
-        let state_rev = self.state.catalog_revision().unwrap_or(0);
         let mut guard = self.inner.write().expect("catalog rwlock poisoned");
         guard.last_checked = Instant::now();
 
-        let calibre_unchanged = matches!(stamp, Ok(s) if guard.last_stamp == Some(s));
-        let state_unchanged = guard.last_state_rev == Some(state_rev);
-        if calibre_unchanged && state_unchanged {
-            return Arc::clone(&guard.snapshot);
-        }
-
-        let mut calibre_readable = guard.snapshot.readable;
-        if !calibre_unchanged {
+        let mut changed = false;
+        if !matches!(stamp, Ok(s) if guard.last_stamp == Some(s)) {
+            let was_readable = guard.calibre_readable;
             match stamp.and_then(|s| Ok((s, load_calibre_books(&self.metadata_db)?))) {
                 Ok((s, books)) => {
                     info!(
@@ -346,7 +361,8 @@ impl CatalogStore {
                     guard.calibre_books = books;
                     guard.last_stamp = Some(s);
                     guard.last_error = None;
-                    calibre_readable = true;
+                    guard.calibre_readable = true;
+                    changed = true;
                 }
                 Err(err) => {
                     let error = format!("{err:#}");
@@ -355,27 +371,48 @@ impl CatalogStore {
                     }
                     guard.last_stamp = None;
                     guard.last_error = Some(error);
-                    calibre_readable = false;
+                    guard.calibre_readable = false;
+                    changed |= was_readable;
                 }
             }
         }
 
-        let local_books = match self.state.list_local_books() {
-            Ok(list) => list
+        match self.load_state(&mut guard) {
+            Ok(loaded) => changed |= loaded,
+            Err(err) => {
+                let error = format!("{err:#}");
+                if guard.last_state_error.as_ref() != Some(&error) {
+                    warn!(%error, "cannot read state.db; keeping the last known books and metadata");
+                }
+                guard.last_state_error = Some(error);
+            }
+        }
+
+        if changed {
+            guard.rebuild();
+        }
+        Arc::clone(&guard.snapshot)
+    }
+
+    /// Read the local books and edited metadata if they have changed. After an error, the last known
+    /// ones stay in use and the next check tries again.
+    fn load_state(&self, inner: &mut InnerCatalog) -> Result<bool> {
+        // Read first: a change that comes in between is then noticed by the next check.
+        let rev = self.state.catalog_revision()?;
+        if inner.last_state_rev != Some(rev) {
+            let books = self.state.list_local_books()?;
+            let overrides = self.state.list_overrides()?;
+            inner.local_books = books
                 .into_iter()
                 .map(|(rec, fmts)| local_books::record_to_book(&self.data_dir, rec, fmts))
-                .collect(),
-            Err(err) => {
-                warn!(error = %err, "failed to load local books from state.db");
-                Vec::new()
-            }
-        };
-        let overrides = self.state.list_overrides().unwrap_or_default();
-
-        let snap = build_snapshot(calibre_readable, &guard.calibre_books, local_books, &overrides);
-        guard.snapshot = Arc::new(snap);
-        guard.last_state_rev = Some(state_rev);
-        Arc::clone(&guard.snapshot)
+                .collect();
+            inner.overrides = overrides;
+            inner.last_state_rev = Some(rev);
+            inner.last_state_error = None;
+            return Ok(true);
+        }
+        inner.last_state_error = None;
+        Ok(false)
     }
 
     /// Force an immediate reload of local books and overrides (plus Calibre if `metadata.db` changed).
@@ -401,10 +438,9 @@ impl CatalogStore {
     /// Show changes to the metadata of books that were just saved or discarded.
     pub fn update_overrides(&self) -> Result<()> {
         let mut guard = self.inner.write().expect("catalog rwlock poisoned");
-        let overrides = self.state.list_overrides()?;
-        let rev = self.state.catalog_revision().unwrap_or(0);
-        Arc::make_mut(&mut guard.snapshot).set_overrides(&overrides);
-        guard.last_state_rev = Some(rev);
+        if self.load_state(&mut guard)? {
+            guard.rebuild();
+        }
         Ok(())
     }
 }
@@ -412,12 +448,12 @@ impl CatalogStore {
 fn build_snapshot(
     calibre_readable: bool,
     calibre_books: &[Book],
-    local_books: Vec<Book>,
+    local_books: &[Book],
     overrides: &[Override],
 ) -> CatalogSnapshot {
     let mut books = Vec::with_capacity(calibre_books.len() + local_books.len());
     // Local books (IDs >= 1_000_000, sorted DESC) first, then Calibre books (sorted DESC).
-    books.extend(local_books);
+    books.extend(local_books.iter().cloned());
     books.extend(calibre_books.iter().cloned());
 
     let mut by_id = HashMap::with_capacity(books.len());
@@ -958,6 +994,40 @@ mod tests {
         let mut store = CatalogStore::new(db.to_path_buf(), dir.to_path_buf(), state, 1);
         store.refresh_interval = Duration::ZERO;
         store
+    }
+
+    #[test]
+    fn keeps_added_books_and_edited_metadata_while_the_state_cannot_be_read() {
+        let (dir, db) = library_with_one_book();
+        let store = eager_store(&db);
+        let id = store.snapshot().books[0].id;
+        let uuid = store.snapshot().books[0].uuid.clone();
+        let src = dir.join("in.pdf");
+        std::fs::write(&src, b"%PDF- %%EOF").unwrap();
+        let meta = local_books::NewLocalBook::default();
+        local_books::add_book_from_file(&dir, &store, &store.state, &src, &meta, None).unwrap();
+        let title = |title: &str| {
+            let changes = [("title", Some(title.to_owned()))];
+            store.state.set_overrides(id, &uuid, &changes).unwrap();
+        };
+        title("Edited");
+        let shown = || {
+            let snap = store.snapshot();
+            (snap.books.len(), snap.get_book(id).unwrap().title.clone())
+        };
+        assert_eq!(shown(), (2, "Edited".to_owned()));
+
+        title("Edited again");
+        let raw = Connection::open(dir.join("state.db")).unwrap();
+        for table in ["local_books", "metadata_overrides"] {
+            raw.execute_batch(&format!("ALTER TABLE {table} RENAME TO away"))
+                .unwrap();
+            assert_eq!(shown(), (2, "Edited".to_owned()), "{table}");
+            assert!(store.update_overrides().is_err(), "{table}");
+            raw.execute_batch(&format!("ALTER TABLE away RENAME TO {table}"))
+                .unwrap();
+        }
+        assert_eq!(shown(), (2, "Edited again".to_owned()));
     }
 
     // Changing permissions leaves the size and modification time of the file as they were.
