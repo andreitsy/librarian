@@ -292,8 +292,18 @@ pub async fn run_remote<W: Write>(
             total,
             zoom,
             finished,
+            not_opened,
         } => {
-            if page.is_none() && total.is_none() && zoom.is_none() && finished.is_none() {
+            if *not_opened {
+                check(
+                    client
+                        .delete(format!("{base}/api/books/{id}/progress"))
+                        .send()
+                        .await?,
+                )
+                .await?;
+                format::print_progress(out, *id, None, json)?;
+            } else if page.is_none() && total.is_none() && zoom.is_none() && finished.is_none() {
                 let detail = fetch_book_detail(&client, base, *id).await?;
                 format::print_progress(out, *id, detail.progress.as_ref(), json)?;
             } else {

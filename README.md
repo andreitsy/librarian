@@ -132,6 +132,7 @@ librarian convert 19 -o ./converted.pdf --force
 librarian edit 42 --title "New Title" --tags "Physics, Favorites" --rating 5
 librarian edit 42 --reset
 librarian progress 42 --page 15 --total 120 --zoom page-width
+librarian progress 42 --not-opened      # forget the progress
 librarian favorite 42 --on
 librarian bookmark add 42 --page 15 --label "Key theorem"
 librarian bookmarks 42

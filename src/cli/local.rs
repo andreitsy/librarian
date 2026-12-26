@@ -260,10 +260,14 @@ pub async fn run_local<W: Write>(
             total,
             zoom,
             finished,
+            not_opened,
         } => {
             let book = find_book(state, *id)?;
 
-            if page.is_none() && total.is_none() && zoom.is_none() && finished.is_none() {
+            if *not_opened {
+                state.state.delete_progress(*id, &book.uuid)?;
+                format::print_progress(out, *id, None, json)?;
+            } else if page.is_none() && total.is_none() && zoom.is_none() && finished.is_none() {
                 let p = state.state.get_progress(*id, &book.uuid)?;
                 format::print_progress(out, *id, p.as_ref(), json)?;
             } else {

@@ -110,6 +110,7 @@ pub enum CliCommand {
         total: Option<i64>,
         zoom: Option<String>,
         finished: Option<bool>,
+        not_opened: bool,
     },
     Favorite {
         id: i64,
@@ -365,6 +366,8 @@ pub fn subcommand_help(cmd: &str) -> String {
             "  --zoom <ZOOM>         Set viewer zoom (e.g. page-width, 1.25)",
             "  --finished            Mark book as finished",
             "  --unfinished          Mark book as still in progress",
+            "  --not-opened          Forget the progress, as if the book had never been opened",
+            "                        (keeps bookmarks, notes, annotations and favorites)",
             "  --json                Output JSON",
         ].join("\n"),
         "favorite" | "fav" => [
@@ -890,6 +893,7 @@ fn parse_subcommand(sub: &str, args: &[String]) -> Result<CliCommand> {
             let mut total: Option<i64> = None;
             let mut zoom: Option<String> = None;
             let mut finished: Option<bool> = None;
+            let mut not_opened = false;
             let mut i = 0;
             while i < args.len() {
                 let a = args[i].as_str();
@@ -907,6 +911,7 @@ fn parse_subcommand(sub: &str, args: &[String]) -> Result<CliCommand> {
                         "--zoom" => zoom = Some(take_val(args, &mut i, inline, f)?),
                         "--finished" => finished = Some(true),
                         "--unfinished" => finished = Some(false),
+                        "--not-opened" => not_opened = true,
                         _ => bail!("unknown option '{a}' for progress"),
                     }
                 } else if id.is_none() {
@@ -916,13 +921,19 @@ fn parse_subcommand(sub: &str, args: &[String]) -> Result<CliCommand> {
                 }
                 i += 1;
             }
-            let id = id.context("usage: librarian progress <BOOK_ID> [--page N] [--total N] [--zoom Z] [--finished|--unfinished]")?;
+            let id = id.context("usage: librarian progress <BOOK_ID> [--page N] [--total N] [--zoom Z] [--finished|--unfinished|--not-opened]")?;
+            if not_opened
+                && (page.is_some() || total.is_some() || zoom.is_some() || finished.is_some())
+            {
+                bail!("--not-opened can't be combined with other progress options");
+            }
             Ok(CliCommand::Progress {
                 id,
                 page,
                 total,
                 zoom,
                 finished,
+                not_opened,
             })
         }
         "favorite" | "fav" => {

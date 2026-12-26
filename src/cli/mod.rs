@@ -303,6 +303,8 @@ mod tests {
         let p_fin = exec_json(&["progress", "1", "--finished"]).await;
         assert_eq!(p_fin["current_page"], 5);
         assert_eq!(p_fin["is_finished"], true);
+        assert!(exec_json(&["progress", "1", "--not-opened"]).await.is_null());
+        assert!(exec_json(&["progress", "1"]).await.is_null());
 
         // 6. favorite
         assert_eq!(exec_json(&["favorite", "1", "--on"]).await["favorite"], true);
