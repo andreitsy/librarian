@@ -8,6 +8,12 @@
             hx-post="{{ base_path }}/api/books/{{ id }}/finished"
             hx-target="closest .finished-control"
             hx-swap="outerHTML">{% if is_finished %}Mark as unfinished{% else %}Mark as finished{% endif %}</button>
+    <button type="button"
+            class="btn btn-ghost btn-sm"
+            data-alert-on-error
+            hx-delete="{{ base_path }}/api/books/{{ id }}/progress"
+            hx-confirm="Forget the page you were on, as if you had never opened this book? Bookmarks, notes and annotations are kept."
+            hx-swap="none">Mark as not opened</button>
 </div>
 {% endmacro %}
 

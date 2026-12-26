@@ -349,6 +349,16 @@ impl StateStore {
         Ok(finished == Some(1))
     }
 
+    /// Forget the reading progress, as if the book had never been opened.
+    pub fn delete_progress(&self, book_id: i64, book_uuid: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("state db mutex poisoned");
+        conn.execute(
+            "DELETE FROM reading_progress WHERE book_id = ?1 AND book_uuid = ?2",
+            params![book_id, book_uuid],
+        )?;
+        Ok(())
+    }
+
     pub fn get_annotated_pdf(&self, book_id: i64, book_uuid: &str) -> Result<Option<AnnotatedPdf>> {
         let conn = self.conn.lock().expect("state db mutex poisoned");
         conn.query_row(

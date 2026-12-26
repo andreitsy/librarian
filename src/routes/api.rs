@@ -1163,6 +1163,22 @@ pub async fn put_progress(
     }
 }
 
+/// Make a book look as if it had never been opened. Its bookmarks, notes and annotations stay.
+pub async fn delete_progress(
+    State(state): State<Arc<AppState>>,
+    Path(book_id): Path<i64>,
+) -> Response {
+    let snap = state.catalog.snapshot();
+    let Some(book) = snap.get_book(book_id) else {
+        return (StatusCode::NOT_FOUND, "Book not found").into_response();
+    };
+    match state.state.delete_progress(book_id, &book.uuid) {
+        // Several parts of the book's page show the progress, so have it reloaded.
+        Ok(()) => (StatusCode::NO_CONTENT, [("HX-Refresh", "true")]).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
 #[derive(Template)]
 #[template(
     source = r#"{% import "macros.html" as ui %}{% call ui::finished_control(base_path, id, is_finished) %}"#,
@@ -1325,6 +1341,30 @@ mod tests {
         let button = app.send_json("POST", "/api/books/1/finished", "").await;
         assert!(button.text().contains("Mark as finished"));
         assert!(app.get("/").await.text().contains(shelf));
+    }
+
+    #[tokio::test]
+    async fn a_book_can_be_marked_as_not_opened() {
+        let app = TestApp::new(&[]);
+        let unopened = app.get("/books/1").await.text();
+        assert!(!unopened.contains("Mark as not opened"));
+
+        for page in [4, 9] {
+            let progress = format!(r#"{{"current_page": {page}, "total_pages": 9}}"#);
+            app.send_json("PUT", "/api/books/1/progress", &progress)
+                .await;
+            let book = app.get("/books/1").await.text();
+            assert!(book.contains("Mark as not opened"));
+
+            let reset = app.htmx("DELETE", "/api/books/1/progress").await;
+            assert_eq!(reset.status, StatusCode::NO_CONTENT);
+            assert_eq!(reset.header("HX-Refresh"), Some("true"));
+            assert_eq!(app.get("/books/1").await.text(), unopened);
+            assert!(!app.get("/").await.text().contains("Continue Reading"));
+        }
+
+        let missing = app.htmx("DELETE", "/api/books/999/progress").await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

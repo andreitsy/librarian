@@ -111,7 +111,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/books/{id}/progress",
             get(api::get_progress)
                 .put(api::put_progress)
-                .post(api::put_progress),
+                .post(api::put_progress)
+                .delete(api::delete_progress),
         )
         .route("/api/books/{id}/finished", post(api::toggle_finished))
         .route(
